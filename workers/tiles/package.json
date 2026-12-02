@@ -7,12 +7,8 @@
     "dev": "wrangler dev",
     "deploy": "wrangler deploy"
   },
-  "dependencies": {
-    "upng-js": "^2.1.0"
-  },
   "devDependencies": {
-    "@cloudflare/workers-types": "^5.20261016.1",
-    "@types/upng-js": "^2.1.5",
-    "wrangler": "^4.151.1"
+    "@cloudflare/workers-types": "^5.20261122.2",
+    "wrangler": "^4.169.0"
   }
 }

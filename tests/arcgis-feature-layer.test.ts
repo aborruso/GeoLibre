@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 import { afterEach, beforeEach, describe, it } from "node:test";
-import { useAppStore } from "@geolibre/core";
+import { createEmptyProject, useAppStore } from "@geolibre/core";
 import type { GeoLibreAppAPI } from "../packages/plugins/src/types";
 import {
   addArcGISLayer,
@@ -912,6 +912,60 @@ describe("addArcGISLayer (feature layer)", () => {
     assert.deepEqual(geometries, ["150,-35,152,-33", "10,10,12,12", "10,10,12,12"]);
   });
 
+  it("unbinds a loader when another project with the same layer id opens", async () => {
+    const geometries: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = new URL(typeof input === "string" ? input : input.toString());
+      if (!url.pathname.endsWith("/query")) return jsonResponse(VIEWPORT_LAYER_INFO);
+      const offset = Number(url.searchParams.get("resultOffset") ?? "0");
+      if (offset > 0) return jsonResponse({ type: "FeatureCollection", features: [] });
+      geometries.push(`${url.origin}${url.pathname} ${url.searchParams.get("geometry")}`);
+      return jsonResponse({ type: "FeatureCollection", features: [viewportFeature(1)] });
+    }) as typeof fetch;
+
+    const restoredLayer = (queryUrl: string) => {
+      const id = useAppStore
+        .getState()
+        .addGeoJsonLayer("Restored", { type: "FeatureCollection", features: [] }, undefined, null);
+      useAppStore.getState().updateLayer(id, {
+        source: { type: "geojson", arcgisQueryUrl: queryUrl },
+        metadata: { sourceKind: "arcgis-feature-query", viewportLoading: true },
+      });
+      return useAppStore.getState().layers.find((layer) => layer.id === id)!;
+    };
+    const first = restoredLayer(`${SERVICE_URL}/query`);
+    const view = fakeViewportMap([144, -39, 146, -37]);
+    restoreArcGISViewportLayers({ getMap: () => view.map } as unknown as GeoLibreAppAPI);
+    assert.ok(view.listeners.has("moveend"));
+
+    // The next project holds a layer with the same id but another service.
+    const otherUrl = "https://other.example.com/arcgis/rest/services/B/FeatureServer/0/query";
+    const project = createEmptyProject("Other");
+    project.layers = [{ ...first, source: { type: "geojson", arcgisQueryUrl: otherUrl } }];
+    await settle();
+    const beforeSwitch = geometries.length;
+    useAppStore.getState().loadProject(project, null);
+    assert.deepEqual(
+      view.offCalls.map(([event]) => event),
+      ["moveend"],
+      "the old project's loader detaches",
+    );
+    assert.equal(reloadArcGISViewportLayer(first.id), null, "no loader until the restore runs");
+
+    // The replacement's restore binds a loader to its own service.
+    restoreArcGISViewportLayers({ getMap: () => view.map } as unknown as GeoLibreAppAPI);
+    await reloadArcGISViewportLayer(first.id);
+    // A pan reaches only the new loader.
+    view.listeners.get("moveend")?.();
+    await settle();
+    const afterSwitch = geometries.slice(beforeSwitch);
+    assert.ok(afterSwitch.length > 0);
+    assert.ok(
+      afterSwitch.every((query) => query.startsWith(otherUrl)),
+      afterSwitch.join("\n"),
+    );
+  });
+
   it("holds a split viewport to maxFeatures across both envelopes", async () => {
     // Each half answers with the cap's worth of distinct features, so an
     // uncoordinated limit would leave the layer holding twice the maximum.
@@ -1373,6 +1427,38 @@ describe("addArcGISLayer (feature layer)", () => {
     assert.equal(layer?.type, "geojson");
     assert.equal(layer?.geojson?.features.length, 1);
     assert.ok(fetchUrls.some((url) => url.startsWith(`${serviceUrl}/query`)));
+  });
+
+  it("resolves the first feature layer of a MapServer root registered as a Feature Service item", async () => {
+    const mapServerUrl = "https://livingatlas.esri.in/server/rest/services/Cities/Noida/MapServer";
+    const fetchUrls: string[] = [];
+    globalThis.fetch = (async (input: RequestInfo | URL) => {
+      const url = typeof input === "string" ? input : input.toString();
+      fetchUrls.push(url);
+      if (url.includes("/content/items/")) return jsonResponse({ url: mapServerUrl });
+      if (url.startsWith(`${mapServerUrl}?`)) {
+        return jsonResponse({
+          layers: [
+            { id: 0, type: "Group Layer", subLayerIds: [1, 2] },
+            { id: 1, type: "Raster Layer", subLayerIds: null },
+            { id: 2, type: "Feature Layer", subLayerIds: null },
+          ],
+        });
+      }
+      return jsonResponse(url.includes("/query") ? QUERY_GEOJSON : LAYER_INFO);
+    }) as typeof fetch;
+
+    const id = await addArcGISLayer(app, {
+      layerType: "feature",
+      sourceType: "portal-item",
+      itemId: "29a492c3a6174bffac6a37fd134b1756",
+      name: "Noida City Boundary",
+    });
+
+    const layer = useAppStore.getState().layers.find((l) => l.id === id);
+    assert.equal(layer?.type, "geojson");
+    assert.equal(layer?.geojson?.features.length, 1);
+    assert.ok(fetchUrls.some((url) => url.startsWith(`${mapServerUrl}/2/query`)));
   });
 });
 

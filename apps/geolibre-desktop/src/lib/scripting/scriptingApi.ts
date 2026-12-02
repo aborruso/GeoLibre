@@ -10,12 +10,16 @@ import {
   runWhiteboxToolWasm,
   topologicalOrder,
   validateModelGraph,
+  evaluateCondition,
+  switchSourceLayerId,
+  portsFor,
   type ProcessingAlgorithm,
   type ProcessingContext,
   type WhiteboxLayerInput,
   type WhiteboxTool,
 } from "@geolibre/processing";
-import { SKETCHES_SOURCE_KIND, addRasterToMap } from "@geolibre/plugins";
+import { SKETCHES_SOURCE_KIND } from "@geolibre/plugins/geo-editor-state";
+import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
 import type { Feature, FeatureCollection } from "geojson";
 import type { RefObject } from "react";
 import type { MapEngine } from "@geolibre/map";
@@ -23,6 +27,12 @@ import { isTiff } from "./binary-output";
 import { beginProcessingRun } from "../processing-history";
 import { imageBlobToDataUrl } from "@geolibre/map";
 import { styleParamPatch } from "./style-params";
+import {
+  base64ToBytes,
+  cogOptionsFromParams,
+  requireHttpUrl,
+  tileOptionsFromParams,
+} from "./raster-params";
 import { parameterKind } from "../whitebox-param-kind";
 import { canUseLayerForParameter, fetchLayerBytes } from "../whitebox-layer-inputs";
 import { createAppAPI } from "../../hooks/usePlugins";
@@ -93,7 +103,9 @@ function addWhiteboxRasterOutput(
   fileName: string,
 ): Promise<string> {
   const file = new File([bytes as BlobPart], fileName, { type: "image/tiff" });
-  return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, { name });
+  return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, {
+    name,
+  });
 }
 
 function whiteboxToolName(tool: WhiteboxTool): string {
@@ -228,6 +240,50 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       }
       return layerId;
     },
+    addTileLayer: (params) => {
+      const url = requireHttpUrl("addTileLayer", params.url);
+      const app = createAppAPI(controllerRefFrom(getController));
+      if (!app.addTileLayer) throw new Error("addTileLayer: not available in this app");
+      return app.addTileLayer(
+        String(params.name ?? "Tile layer"),
+        url,
+        tileOptionsFromParams(params.options),
+      );
+    },
+    addCogLayer: async (params) => {
+      const url = requireHttpUrl("addCogLayer", params.url);
+      const app = createAppAPI(controllerRefFrom(getController));
+      if (!app.addCogLayer) throw new Error("addCogLayer: not available in this app");
+      return app.addCogLayer(
+        String(params.name ?? "COG"),
+        url,
+        cogOptionsFromParams(params.options),
+      );
+    },
+    addRasterBytes: async (params) => {
+      if (typeof params.data !== "string" || !params.data) {
+        throw new Error("addRasterBytes: data must be a base64-encoded GeoTIFF");
+      }
+      const name = String(params.name ?? "Raster");
+      const file = new File([base64ToBytes(params.data) as BlobPart], `${name}.tif`, {
+        type: "image/tiff",
+      });
+      const { colormap, rescaleMin, rescaleMax, nodata, opacity, beforeLayerId, zoomTo } =
+        cogOptionsFromParams(params.options);
+      return addRasterToMap(createAppAPI(controllerRefFrom(getController)), file, {
+        name,
+        ...(beforeLayerId ? { beforeId: beforeLayerId } : {}),
+        ...(zoomTo !== undefined ? { zoomTo } : {}),
+        state: {
+          ...(colormap !== undefined ? { colormap } : {}),
+          ...(rescaleMin !== undefined && rescaleMax !== undefined
+            ? { rescale: [[rescaleMin, rescaleMax]] }
+            : {}),
+          ...(nodata !== undefined ? { nodata } : {}),
+          ...(opacity !== undefined ? { opacity } : {}),
+        },
+      });
+    },
     removeLayer: (params) => {
       useAppStore.getState().removeLayer(requireLayerId(params));
       return null;
@@ -251,6 +307,83 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         .setLayerStyle(requireLayerId(params), params.style as Record<string, unknown>);
       return null;
     },
+    setLabels: (params) => {
+      const layerId = requireLayerId(params);
+      const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      if (!layer) throw new Error(`No layer with id "${layerId}"`);
+      const patch = params.labels;
+      if (!patch || typeof patch !== "object" || Array.isArray(patch)) {
+        throw new Error("setLabels: labels must be an object");
+      }
+      const merged = {
+        ...layer.style.labels,
+        ...(patch as Partial<typeof layer.style.labels>),
+      };
+      if (
+        typeof merged.minZoom === "number" &&
+        typeof merged.maxZoom === "number" &&
+        merged.minZoom > merged.maxZoom
+      ) {
+        throw new Error(
+          `setLabels: merged minZoom (${merged.minZoom}) must be <= maxZoom (${merged.maxZoom})`,
+        );
+      }
+      useAppStore.getState().setLayerStyle(layerId, { labels: merged });
+      return merged;
+    },
+    setFilter: (params) => {
+      const layerId = requireLayerId(params);
+      const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      if (!layer) throw new Error(`No layer with id "${layerId}"`);
+      let expression = params.expression;
+      if (typeof expression === "string") {
+        const trimmed = expression.trim();
+        if (!trimmed) {
+          expression = null;
+        } else {
+          try {
+            expression = JSON.parse(trimmed);
+          } catch {
+            throw new Error("setFilter: expression string is not valid JSON");
+          }
+        }
+      }
+      if (expression === undefined || expression === null) {
+        useAppStore.getState().setLayerFilterExpression(layerId, null);
+        return null;
+      }
+      if (!Array.isArray(expression)) {
+        throw new Error("setFilter: expression must be a MapLibre expression array or null");
+      }
+      if (expression.length === 0) {
+        useAppStore.getState().setLayerFilterExpression(layerId, null);
+        return null;
+      }
+      if (typeof expression[0] !== "string" || !expression[0].trim()) {
+        throw new Error("setFilter: expression must start with an operator string");
+      }
+      useAppStore.getState().setLayerFilterExpression(layerId, expression);
+      return expression;
+    },
+    setRenderer: (params) => {
+      const renderer = params.renderer;
+      /* eslint-disable local/no-renderer-kind-checks -- validating the setRenderer command argument itself */
+      if (
+        renderer !== "maplibre" &&
+        renderer !== "cesium" &&
+        renderer !== "mapbox" &&
+        renderer !== "arcgis"
+      ) {
+        /* eslint-enable local/no-renderer-kind-checks */
+        throw new Error(
+          `setRenderer: renderer must be "maplibre", "cesium", "mapbox", or "arcgis", got ${JSON.stringify(
+            renderer,
+          )}`,
+        );
+      }
+      useAppStore.getState().setPrimaryRenderer(renderer);
+      return renderer;
+    },
     setBasemap: (params) => {
       // Validate the scheme: reject undefined/non-string (would store the literal
       // "undefined") and non-http(s) schemes like javascript:/data: that would
@@ -268,13 +401,26 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
     setControlVisible: (params) => {
       const control = params.control;
       const visible = Boolean(params.visible);
+      const options = params.options;
+      if (
+        options !== undefined &&
+        (options === null || typeof options !== "object" || Array.isArray(options))
+      ) {
+        throw new Error("setControlVisible: options must be an object");
+      }
       if (isScriptablePanel(control)) {
         // The shared helpers make opens idempotent. Always forward a close
         // so it can cancel initialization before a panel becomes visible.
+        // Options (Measure's collapsed state and units, Minimap's size) are
+        // validated by the panel itself (GeoLibre#3241).
         const app = createAppAPI(controllerRefFrom(getController));
-        if (visible) app.openControlPanel(control);
-        else app.closeControlPanel(control);
+        if (!visible) app.closeControlPanel(control);
+        else if (options === undefined) app.openControlPanel(control);
+        else app.openControlPanel(control, options);
         return visible;
+      }
+      if (options !== undefined) {
+        throw new Error("setControlVisible: options are only supported for measure and minimap");
       }
       if (isScriptableMapControl(control)) {
         // Record before applying. The controller is created asynchronously, so a
@@ -528,6 +674,17 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
       const byKey = new Map(catalog.map((descriptor) => [descriptor.key, descriptor]));
       const resolve = (provider: string | undefined, toolId: string | undefined) =>
         provider && toolId ? byKey.get(`${provider}:${toolId}`) : undefined;
+      for (const node of graph.nodes) {
+        if (
+          node.kind === "iterate-features" ||
+          node.kind === "iterate-rasters" ||
+          node.kind === "collect-results"
+        ) {
+          throw new Error(
+            `runModelBuilder: Iteration nodes ("${node.kind}") are not supported via scripting API execution; run this model in Model Builder to execute iterators.`,
+          );
+        }
+      }
       const issues = validateModelGraph(graph, resolve);
       if (issues.length) throw new Error(issues.map((issue) => issue.message).join("\n"));
       const ordered = topologicalOrder(graph);
@@ -539,9 +696,43 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         list.push(edge);
         incoming.set(edge.to, list);
       }
+      const SKIPPED = "__SKIPPED__";
       const produced = new Map<string, Map<string, string>>();
       const outputLayerIds: string[] = [];
       for (const node of ordered) {
+        const incomingEdges = incoming.get(node.id) ?? [];
+        let anyReal = false;
+        let anySkipped = false;
+        let allSkipped = incomingEdges.length > 0;
+        for (const edge of incomingEdges) {
+          const lId = produced.get(edge.from)?.get(edge.fromPort);
+          if (lId === SKIPPED) {
+            anySkipped = true;
+          } else if (lId !== undefined) {
+            anyReal = true;
+            allSkipped = false;
+          } else {
+            allSkipped = false;
+          }
+        }
+        // Any input from an unselected branch puts the node on that branch
+        // (as in runModelGraph); only a merge takes one live branch of two.
+        if (node.kind === "conditional-merge") {
+          if (anyReal) allSkipped = false;
+        } else if (anySkipped) {
+          allSkipped = true;
+        }
+        if (allSkipped) {
+          const desc = node.kind === "tool" ? resolve(node.provider, node.toolId) : undefined;
+          const nodePorts = portsFor(node, desc);
+          const skippedOutputs = new Map<string, string>();
+          for (const outPort of nodePorts.outputs) {
+            skippedOutputs.set(outPort.id, SKIPPED);
+          }
+          produced.set(node.id, skippedOutputs);
+          continue;
+        }
+
         if (node.kind === "input") {
           const layerId = node.layerId ?? "";
           if (!useAppStore.getState().layers.some((layer) => layer.id === layerId)) {
@@ -553,9 +744,80 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         if (node.kind === "output") {
           const edge = incoming.get(node.id)?.[0];
           const layerId = edge ? produced.get(edge.from)?.get(edge.fromPort) : undefined;
+          if (layerId === SKIPPED) continue;
           if (!layerId) throw new Error(`No result reached output "${node.name ?? node.id}"`);
           if (node.name?.trim()) useAppStore.getState().updateLayer(layerId, { name: node.name });
           outputLayerIds.push(layerId);
+          continue;
+        }
+
+        if (node.kind === "conditional-switch") {
+          const edge =
+            incoming.get(node.id)?.find((e) => e.toPort === "input") ?? incoming.get(node.id)?.[0];
+          // Like runModelGraph: an unwired switch routes the layer it names.
+          const layerId = edge
+            ? produced.get(edge.from)?.get(edge.fromPort)
+            : switchSourceLayerId(node);
+          if (!layerId || layerId === SKIPPED) {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", SKIPPED],
+                ["false", SKIPPED],
+              ]),
+            );
+            continue;
+          }
+          const layer = useAppStore.getState().layers.find((l) => l.id === layerId);
+          const isVector = layer?.type === "geojson" && layer.geojson;
+          const cond = evaluateCondition({
+            // A raster condition reads only the name (and metadata), so the
+            // layer's bytes are not fetched here.
+            inputValue: isVector
+              ? { kind: "vector", geojson: layer.geojson as FeatureCollection }
+              : layer
+                ? { kind: "raster", bytes: new Uint8Array(), name: layer.name }
+                : undefined,
+            parameters: node.parameters,
+          });
+          if (cond) {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", layerId],
+                ["false", SKIPPED],
+              ]),
+            );
+          } else {
+            produced.set(
+              node.id,
+              new Map([
+                ["true", SKIPPED],
+                ["false", layerId],
+              ]),
+            );
+          }
+          continue;
+        }
+
+        if (node.kind === "conditional-merge") {
+          const trueEdge = incoming.get(node.id)?.find((e) => e.toPort === "true");
+          const falseEdge = incoming.get(node.id)?.find((e) => e.toPort === "false");
+          const trueId = trueEdge ? produced.get(trueEdge.from)?.get(trueEdge.fromPort) : undefined;
+          const falseId = falseEdge
+            ? produced.get(falseEdge.from)?.get(falseEdge.fromPort)
+            : undefined;
+          const activeId =
+            trueId && trueId !== SKIPPED
+              ? trueId
+              : falseId && falseId !== SKIPPED
+                ? falseId
+                : undefined;
+          if (!activeId) {
+            produced.set(node.id, new Map([["out", SKIPPED]]));
+          } else {
+            produced.set(node.id, new Map([["out", activeId]]));
+          }
           continue;
         }
 
@@ -563,7 +825,9 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         if (!descriptor || !node.provider || !node.toolId) {
           throw new Error(`Unknown Model Builder tool "${node.toolId ?? ""}"`);
         }
-        const toolParams: Record<string, unknown> = { ...(node.parameters ?? {}) };
+        const toolParams: Record<string, unknown> = {
+          ...(node.parameters ?? {}),
+        };
         for (const edge of incoming.get(node.id) ?? []) {
           const layerId = produced.get(edge.from)?.get(edge.fromPort);
           if (!layerId) throw new Error(`No result reached "${descriptor.name}"`);
@@ -571,7 +835,10 @@ export function createScriptingHandlers(deps: ScriptingDeps): ScriptingHandlers 
         }
         const handler =
           node.provider === "whitebox" ? handlers.runWhiteboxTool : handlers.runAlgorithm;
-        const result = (await handler({ id: node.toolId, params: toolParams })) as {
+        const result = (await handler({
+          id: node.toolId,
+          params: toolParams,
+        })) as {
           resultLayerIds?: unknown;
         };
         const resultLayerIds = result?.resultLayerIds;

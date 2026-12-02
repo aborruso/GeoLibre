@@ -14,6 +14,10 @@ an iframe. State syncs both ways through a single `.geolibre.json` project, so
 data you add from Python appears in the UI, and edits you make in the UI
 (panning, zooming, adding layers) are readable back from Python.
 
+The [Python API Reference](python-api/index.md) documents the package's main
+modules, generated from their docstrings. The MCP server is covered separately
+in [MCP Server](mcp.md).
+
 ## Install
 
 ```bash
@@ -185,12 +189,14 @@ m2.load_project("my-map.geolibre.json")
 m2
 ```
 
-`to_project()`, `save_project()`, and `to_html()` redact credentials — API keys,
-tokens, authenticated request headers, secret environment variables (every row
-not marked `"secret": false`), geocoder keys, and
-credential URL parameters — so anything you serialize, commit, or share is safe
-by default. Pass `keep_credentials=True` to `to_project()` or `save_project()`
-for a trusted local file that must keep working without re-entering them:
+`to_project()`, `save_project()`, and `to_html()` redact credentials (API keys,
+tokens, authenticated request headers, secret environment variables not marked
+`"secret": false`, geocoder keys, and credential URL parameters across layers,
+basemaps, `mapboxStyleUrl`, and `terrainSource`) and strip inline GeoJSON from
+layers marked `capabilities.export: false`, so anything you serialize, commit,
+or share is safe by default. Pass `keep_credentials=True` to `to_project()` or
+`save_project()` for a trusted local file that must keep working without
+re-entering them:
 
 ```python
 m.save_project("private.geolibre.json", keep_credentials=True)
@@ -207,10 +213,63 @@ Map(
     zoom=4,
     basemap="dark",      # a basemap name or a MapLibre style URL
     height="800px",
-    layout="embed",      # "embed" (compact UI), "full" (desktop UI), or "maponly"
+    app_layout="embed",  # "embed" (compact UI), "full" (desktop UI), or "maponly"
     theme="light",       # "light" or "dark"
+    toolbar=True,        # top toolbar and its menus
+    layer_panel=True,    # Layers panel
+    style_panel=True,    # Style (symbology) panel
+    status_bar=True,     # bottom status bar
 )
 ```
+
+### Show or hide parts of the UI
+
+`toolbar`, `layer_panel`, `style_panel`, and `status_bar` each take `True` (show),
+`False` (hide), or `None` (the default: keep the layout's default and the
+viewer's saved settings). For example, a map with menus but no side panels:
+
+```python
+m = Map(layer_panel=False, style_panel=False)
+```
+
+They are also traits, so changing one on a displayed map reloads the app with
+the new chrome and replays the project into it:
+
+```python
+m.toolbar = False
+```
+
+A reload starts the app fresh, so change these between interactions rather than
+mid-edit: a UI edit from the last moment before the change may not have synced
+back to Python yet, and a `get_*` query still waiting on the old app times out.
+
+`app_layout="maponly"` hides all chrome no matter what these say. Exports from
+`to_html()` carry the same settings.
+
+Each option, plus `app_layout`, `theme`, and `renderer`, falls back to an environment
+variable when it is not passed, so a deployment can set the look of every map
+without changing notebook code. An explicit argument always wins.
+
+| Argument      | Environment variable   | Values                                                          |
+| ------------- | ---------------------- | --------------------------------------------------------------- |
+| `toolbar`     | `GEOLIBRE_TOOLBAR`     | `true`/`false`, `1`/`0`, `on`/`off`, `yes`/`no`, `show`/`hide` |
+| `layer_panel` | `GEOLIBRE_LAYER_PANEL` | as above                                                        |
+| `style_panel` | `GEOLIBRE_STYLE_PANEL` | as above                                                        |
+| `status_bar`  | `GEOLIBRE_STATUS_BAR`  | as above                                                        |
+| `app_layout`  | `GEOLIBRE_APP_LAYOUT`  | `embed`, `full`, or `maponly`                                   |
+| `theme`       | `GEOLIBRE_THEME`       | `light` or `dark`                                               |
+| `renderer`    | `GEOLIBRE_RENDERER`    | `maplibre`, `cesium`, `mapbox`, or `arcgis`                     |
+
+```bash
+export GEOLIBRE_LAYER_PANEL=hide
+export GEOLIBRE_STYLE_PANEL=hide
+jupyter lab
+```
+
+An unrecognized value for one of the four toggles is ignored with a warning; an
+invalid `GEOLIBRE_APP_LAYOUT`, `GEOLIBRE_THEME`, or `GEOLIBRE_RENDERER` raises
+`ValueError`. To switch the rendering engine of a displayed map, call
+`m.set_renderer("cesium")`.
 
 ## Interactive scripting
 
@@ -255,7 +314,11 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 !!! note "Blocking queries"
     Interactive queries block the kernel until the app replies (via
     `jupyter_ui_poll`, installed automatically). Pass `timeout=` for slow calls,
-    e.g. `m.run_algorithm(..., timeout=300)`.
+    e.g. `m.run_algorithm(..., timeout=300)`. Every query method also has an
+    `*_async()` variant (`await m.get_center_async()`, `await m.fly_to_async(...)`,
+    ...) that awaits the reply instead of blocking a thread — the right choice
+    inside `async` code, such as a Shiny for Python app, where the blocking
+    variants can only run on a worker thread.
 
 ## API reference
 
@@ -279,15 +342,16 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `run_model_builder(graph, timeout=)` | Run a serialized Model Builder graph in the displayed app. |
 | `list_whitebox_tools()` / `run_whitebox_tool(tool_id, parameters=None, timeout=)` | List, or run in the browser via WASM, the bundled Whitebox tools; `run_whitebox_tool` returns `{logs, resultLayerIds}`. |
 | `to_image(path=None, timeout=)` | Capture the map as PNG bytes, or write to `path`. |
-| `to_html(path=None, title=, width=, height=, app_url=)` | Export a standalone HTML page that embeds the current project (credentials redacted) in this map's `layout` and `theme`; returns the HTML or writes to `path`. |
+| `to_html(path=None, title=, width=, height=, app_url=)` | Export a standalone HTML page that embeds the current project (credentials redacted) in this map's `app_layout` and `theme`; returns the HTML or writes to `path`. |
 | `on(event, cb)` / `on_click` / `on_selection_change` / `on_layer_change` | Register event callbacks; returns an unsubscribe function. |
 | `request(method, params=None, timeout=)` | Low-level command primitive behind the methods above. |
+| `request_async(method, params=None, timeout=)` | Awaitable counterpart of `request()`; each query/processing method above has an `*_async()` twin. |
 
 ### Data, view & projects
 
 | Method | Description |
 | --- | --- |
-| `Map(center, zoom, basemap=, renderer=, height=, layout=, theme=, server_proxy=)` | Create a map. |
+| `Map(center, zoom, basemap=, renderer=, height=, app_layout=, layout=, theme=, server_proxy=, toolbar=, layer_panel=, style_panel=, status_bar=)` | Create a map. `app_layout` picks the app chrome, and `toolbar`/`layer_panel`/`style_panel`/`status_bar` show or hide single parts of it (see [Show or hide parts of the UI](#show-or-hide-parts-of-the-ui)); `layout` takes an `ipywidgets.Layout`, as on any widget, and its `height` also sizes the map. Passing a chrome string as `layout=` still works but is deprecated. |
 | `add_geojson(data, name=, **style)` | Add GeoJSON from a dict, file path, URL, JSON string, or GeoDataFrame. |
 | `add_gdf(gdf, name=, column=None, **style)` | Add a GeoDataFrame, optionally as a choropleth. |
 | `add_csv(data, x="longitude", y="latitude", name=, **style)` / `add_xy_data(...)` | Add points from a CSV path, URL, text, DataFrame, or row mappings. |
@@ -295,7 +359,7 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `add_markers(points, name=, color=, opacity=, radius=, stroke_color=, stroke_width=, shape=, size=, icon=, **style)` | Add point markers from `(lng, lat)` pairs, `{lng/lon/x, lat/y, …}` dicts, GeoJSON, or a GeoDataFrame. |
 | `add_circle_markers(points, name=, radius=, **style)` | Add circle markers with an explicit `radius`. |
 | `add_marker_cluster(points, name=, cluster_radius=, cluster_max_zoom=, **style)` | Add clustered point markers. |
-| `add_heatmap(points, name=, radius=, intensity=, color_ramp=, weight_field=, **style)` | Add point data using the density heatmap renderer, optionally weighted by a numeric field. |
+| `add_heatmap(points, name=, radius=, intensity=, color_ramp=, weight_field=, **style)` | Add point data using the density heatmap renderer, optionally weighted by a numeric field (each weight is divided by the field's maximum, so the heaviest point counts as one unweighted point). |
 | `add_choropleth(data, column, name=, class_count=, colormap=, scheme=, **style)` | Add a GeoJSON layer with graduated symbology computed from a numeric `column`. |
 | `add_data(data, column=None, name=, **kwargs)` | Add data; a choropleth when `column` is given, else a plain GeoJSON layer (leafmap parity). |
 | `add_vector(data, name=, render_mode=, data_format=, source_layer=, **style)` | Add a vector dataset from a URL (GeoParquet, FlatGeobuf, zipped Shapefile, GeoJSON, …) or a local file (read via GeoPandas and inlined). |
@@ -308,6 +372,7 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `add_pmtiles(url, name=, tile_type=, source_layers=, **style)` | Add a PMTiles archive (vector or raster). |
 | `add_tile_layer(url, name=, tile_size=, attribution=, bounds=, **style)` | Add a raster XYZ tile layer. |
 | `add_ee_layer(ee_object, vis_params=, name=, shown=, opacity=)` | Add an authenticated Google Earth Engine object as raster tiles (needs `earthengine-api`). |
+| `add_planetary_computer(collection, item=, name=, datetime=, bbox=, preset=, assets=, expression=, rescale=, colormap=, max_cloud_cover=, visible=, opacity=)` | Add Microsoft Planetary Computer imagery by collection id: one STAC `item`, or without it a mosaic of every item matching `datetime` and `max_cloud_cover`. No credentials and no network access while authoring; the app's Planetary Computer panel builds and can restyle the layer (MapLibre renderer). |
 | `add_wms(endpoint, layers, name=, styles=, image_format=, transparent=, tile_size=, version=, crs=, bounds=, **style)` | Add a WMS layer (GetMap, tiled raster). `bounds` is `[west, south, east, north]`, needed for zoom-to-layer. `crs` defaults to `EPSG:3857`; for a server without Web Mercator pass a CRS it lists: preferably a geographic one (`EPSG:4326`, `EPSG:4258`, `EPSG:6706`, or `CRS:84` with `version="1.3.0"`), otherwise a projected `EPSG:<code>` such as `EPSG:25832`, which the desktop app warps from its EPSG tables. Only the desktop app redraws those tiles into Web Mercator: the web build and `to_html` pages still send the Web Mercator BBOX, so such a layer stays blank there. |
 | `add_wmts(url, name=, tile_size=, bounds=, **style)` | Add a WMTS layer from a tile URL template. |
 | `add_wfs(endpoint, type_name, name=, version=, output_format=, srs_name=, max_features=, **style)` | Add a WFS layer (GetFeature GeoJSON, fetched and inlined). |
@@ -320,11 +385,14 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `prelabel_point_cloud(url, input_file, tool="ground", only_unclassified=True)` | Run the annotator's Whitebox pre-label on a local copy of a LiDAR layer and save the changed classes as its labels (`ground` or `ground-vegetation`; needs `geolibre[pointcloud]`). |
 | `write_labeled_point_cloud(url, input_file, output_file)` | Write a local copy of a LiDAR layer's LAS/LAZ/COPC file with the saved labels and instance ids applied, streaming files larger than memory (needs `geolibre[pointcloud]`). |
 | `set_point_cloud_classes(classes)` | Define the annotator's custom classes, e.g. `[{"code": 64, "name": "Car", "color": "#e11d48"}]` (codes 19-255); the LiDAR layer draws them in their colour and names them in its legend. |
-| `add_3d_tiles(url=None, name=, ion_asset_id=, altitude_offset=, request_headers=, **style)` | Add a 3D Tiles `tileset.json` URL, or a Cesium Ion tileset by asset id (3D globe only). |
+| `add_3d_tiles(url=None, name=, ion_asset_id=, altitude_offset=, request_headers=, **style)` | Add a 3D Tiles `tileset.json` URL, an ArcGIS I3S scene layer (`.../SceneServer/layers/<n>`), or a Cesium Ion tileset by asset id (3D globe only). |
 | `add_cesium_ion(asset_id, name=, kind="3d-tiles", altitude_offset=, **style)` | Add a Cesium Ion asset by id: a 3D Tiles tileset or (`kind="imagery"`) an imagery layer. Renders on the 3D globe, with the app's Ion token. |
 | `add_czml(url=None, name=, data=, source_path=, **style)` | Add a CZML (Cesium Language) dynamic 3D scene by URL or inline packets: orbits, vehicle tracks, moving models. Renders on the 3D globe, which follows the document's clock. |
 | `add_cesium_kml(url=None, name=, data=, source_path=, **style)` | Native KML/KMZ on the globe with document styles and overlays. Supply a URL, inline XML, or a KMZ data URL; use `add_kml` for vector conversion. |
 | `add_video(urls, coordinates, name=, **style)` | Add a georeferenced video (four `[lng, lat]` corners). |
+| `add_arcgis_layer(url, name=, service=, tiled=False, sublayers=, rendering_rule=, max_features=, bounds=, attribution=, **style)` | Add an ArcGIS REST MapServer or ImageServer (`service="map"`/`"image"`, dynamic export or a validated public image cache with `tiled=True`) or a FeatureServer layer (`service="feature"`, features in view loaded when the project opens with the MapLibre renderer). Cached mode reads at most 2 MiB of metadata with a 30-second socket inactivity timeout and an elapsed-time check between reads and refuses dynamic-only options, incompatible grids and raw LERC. |
+| `add_arcgis_vector_tile_layer(url, name=, bounds=, attribution=)` | Add an ArcGIS VectorTileServer drawn with the service's own default style. The description (2 MiB cap) and style (8 MiB cap) are read now, each with a 30-second deadline, and stored on an `arcgis` layer exactly as the app saves one, so the project opens with the same cartography. Styles the app cannot draw are refused. No tokens or portal items. |
+| `add_zarr(url, variable, name=, selector=, clim=, colormap=, bounds=, crs=, spatial_dimensions=, icechunk_branch=None, **style)` | Add one variable of a Zarr data cube. Public HTTP(S) Icechunk repositories reopen on the saved branch: pass `icechunk_branch="main"` or an encoded `#icechunk=...` URL. Local session stores cannot be saved. Default `Map` exports redact credential query parameters from the URL, but `save_project(..., keep_credentials=True)` and the low-level `authoring.save_project` keep them, and `icechunk_branch` does not remove them. |
 | `add_basemap(basemap)` / `set_basemap(basemap)` | Set the background basemap. |
 | `split_map(left_layers=None, right_layers=None, orientation=, position=, control_position=)` | Add a swipe (split-map) comparison slider between two layer sets. |
 | `set_map_legend(title=None, position=, group_by_layer=, visible=, collapsed=)` | Show the map legend (Controls → Legend), whose rows come from each visible layer's symbology. One per map; calling it again updates it. |
@@ -342,6 +410,7 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `set_tooltip(layer, fields=True)` / `clear_popup(layer)` | Turn a hover tooltip on (or off), or drop the popup config and restore the default popup. |
 | `set_layer_metadata(layer, merge=False, title=, abstract=, keywords=, license=, attribution=, contact=, lineage=, temporal_extent=, links=)` / `clear_layer_metadata(layer)` | Describe a layer for catalogs (the app's Metadata dialog, its STAC Item export and GeoParquet export metadata). Emails, dates (ISO 8601) and link URLs are validated. `Layer.descriptive_metadata` reads it back. |
 | `set_layer_filter(layer, expression)` | Hide a layer's features that do not match a boolean MapLibre expression, e.g. `[">=", ["get", "pop"], 100000]` (the filter Select by Expression → Filter layer saves). `None` clears it. |
+| `set_floor_picker(layer, field="level", level=None, mode=None)` | Link a multi-floor layer to the app's on-map [floor picker](user-guide/styling.md#floor-picker) and choose the floor shown (`"0"`, `-1`), with `mode="only"` (the default) or `"below"` for that floor and the ones under it. `level=None` keeps the floor already shown, and `mode="all"` shows every floor. The floor's values are resolved from the layer's inline GeoJSON; without it the app resolves them once it loads the layer's features, and tile-backed layers are not narrowed. Reads OpenStreetMap `level` values such as `"0;1"`. The floor is shared by every linked layer; `field=None` unlinks. |
 | `set_labels(layer, field=None, expression=None, enabled=None, **options)` | Label features from a property or a text expression. Options: `placement`, `size`, `color`, `halo_color`, `halo_width`, `min_zoom`, `max_zoom`, `allow_overlap`, `anchor`, `offset_x`, `offset_y`, `rotation`, `max_width`, `transform`, `number_format`, `number_decimals`, `number_locale`, `dedupe`, and the data-defined `size_expression`, `color_expression`, `opacity_expression`, `visibility_expression`, `priority_expression`. Settings left out keep their values. |
 | `set_plugin_state(plugin_id, state=None, position=, activate=True, allow_unknown=False, clear=False)` | Store a plugin's saved project state (the blob it restores on open) for a built-in id in `geolibre.project.PLUGIN_STATE_IDS`, or an external plugin's id with `allow_unknown=True`. `state` must be plain JSON; omit it to change only `position`/`activate`. `clear=True` removes the stored state and leaves activation alone. |
 | `set_story_map(**settings)` | Set the [story map](project-format.md#story-map)'s `title`, `subtitle`, `byline`, `footer`, `theme`, `show_markers`, `marker_color`, `inset`, `inset_position`, `hide_chapter_nav`, `start_slide`, `end_slide`. |
@@ -349,8 +418,11 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 | `move_story_chapter(chapter, index)` / `remove_story_chapter(chapter)` | Reorder or drop a chapter by id, title, or 0-based index. |
 | `add_bookmark(name, center=, zoom=, pitch=, bearing=, folder=, visible_layers=)` | Save a view to the Bookmarks panel; camera values left out come from the saved view. `folder` is a folder id or name (a new name creates it); `visible_layers` lists the layers (ids, names, or handles) to show when it is opened. |
 | `remove_bookmark(bookmark)` | Drop a bookmark by id, name, or 0-based index. |
+| `add_layer_group(name, layers=, parent=, collapsed=, visible=, opacity=)` / `set_layer_group(layers, group)` / `remove_layer_group(group)` | Group layers into (nested) Layers panel folders. A group's visibility and opacity apply on top of each member's; removing a group keeps its layers. |
+| `add_dashboard_widget(layer, widget_type, **options)` / `remove_dashboard_widget(widget)` / `set_dashboard_columns(columns)` | Build the Dashboard panel (`histogram`, `scatter`, `bar`, `line`, `box`, `pie`, `indicator`, `selector`, `list`). Options such as `field`, `category`, `aggregation` are validated the way the app reads them. |
+| `set_print_layout(reset=False, **settings)` | Set Print Layout composer settings (`title`, `paper_size`, `show_inset`, `grid_type`, `map_frame_box`, `element_offsets`, ...). With `reset=False`, unspecified settings are preserved and `element_offsets` merges by element name. With `reset=True`, all settings, including the title, return to defaults before the supplied settings apply. |
 | `set_identify(layer="all")` | Arm the Identify tool so a click opens the popup: on one layer (id, name, or handle), on a list of layers, on every visible layer (`"all"`), or off (`None`). |
-| `show_control(name, visible=True)` / `hide_control(name)` | Show or hide a toolbar panel (`bookmark`, `search`, `measure`, `minimap`, `print`) or a built-in map control (`navigation`, `fullscreen`, `compass`, `geolocate`, `globe`, `scale`, `attribution`, `logo`). |
+| `show_control(name, visible=True, *, collapsed=None, distance_unit=None, area_unit=None)` / `hide_control(name)` | Show or hide a toolbar panel (`bookmark`, `search`, `measure`, `minimap`, `print`) or a built-in map control (`navigation`, `fullscreen`, `compass`, `geolocate`, `globe`, `scale`, `attribution`, `logo`). `collapsed=True` opens `measure` or `minimap` as just its on-map button; `distance_unit` and `area_unit` set Measure's starting units. |
 | `set_projection(projection)` / `projection` | Draw the map as a `"globe"` (the default) or flat `"mercator"` map; saved in the project. |
 | `to_project(keep_credentials=False)` | Return the current project as a dict, credentials redacted unless `keep_credentials=True`. |
 | `load_project(src)` | Replace the project from a dict, JSON string, or `.geolibre.json` path. |
@@ -358,6 +430,14 @@ m.on_layer_change(lambda e: print("layers", e["layerIds"]))
 
 Style keyword arguments (for example `fillColor`, `strokeColor`, `strokeWidth`,
 `circleRadius`) map to the GeoLibre [layer style fields](project-format.md).
+
+WFS, Zarr, video, and ArcGIS builders reject URLs containing embedded
+usernames or passwords, which browser fetch cannot use. Signed query URLs for
+WFS, Zarr, and video remain supported in trusted local projects. `Map.save_project`
+and `Map.to_project` redact credentials by default; `keep_credentials=True`
+preserves them for private use. Low-level `authoring.save_project` and MCP file
+edits preserve the existing project's contents, so use a redacted Map export
+when sharing a project.
 
 ### Marker symbology
 
@@ -433,6 +513,9 @@ m.show_control("bookmark")       # open the Bookmarks panel
 m.show_control("search")         # open the place search box
 m.hide_control("globe")          # hide the globe/flat toggle button
 m.set_projection("mercator")     # draw a flat map instead of a globe
+
+# Measure as just its ruler button, in US units, until a viewer clicks it.
+m.show_control("measure", collapsed=True, distance_unit="feet", area_unit="acres")
 ```
 
 `save_project`, `to_project` and `to_html` save the Identify target and the
@@ -641,6 +724,14 @@ geolibre-mcp --root ~/maps
 It builds projects through the same builders this package uses, so anything it
 writes opens in the widget (and in the desktop and web apps) unchanged. See
 [MCP server](mcp.md) for the tool list and client configuration.
+
+The built-in Notebook panel's kernel client uses the same method budgets as Live MCP:
+60 seconds for GeoJSON layer additions, feature reads, and image exports;
+120 seconds for raster-byte additions; 30 minutes for algorithms and Whitebox
+tools; and one hour for model graphs. Other requests keep the five-second
+default. The kernel socket waits one second longer than the command budget so
+the relay can report a result timeout. An accepted layer addition that times
+out is not sent again; use `list_layers()` to find the layer when it completes.
 
 ## Building from source
 

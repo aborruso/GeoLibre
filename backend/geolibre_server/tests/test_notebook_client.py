@@ -112,6 +112,68 @@ def test_model_builder_graph_is_sent_as_one_command(relay, displays):
     assert displays == []
 
 
+def test_add_raster_sends_base64_and_display_options(relay, displays):
+    notebook_client.HostMap().add_raster(b"II*\x00", "Slope", colormap="magma", rescale=(0, 45))
+
+    assert json.loads(relay.calls[0].data) == {
+        "type": "geolibre:command",
+        "requestId": json.loads(relay.calls[0].data)["requestId"],
+        "method": "addRasterBytes",
+        "params": {
+            "name": "Slope",
+            "data": "SUkqAA==",
+            "options": {"colormap": "magma", "rescaleMin": 0.0, "rescaleMax": 45.0},
+        },
+        "timeoutSeconds": 120.0,
+    }
+
+
+def test_add_cog_and_tile_layer_send_their_urls(relay, displays):
+    host = notebook_client.HostMap()
+    host.add_cog("https://x.test/dem.tif", "DEM", colormap="terrain", opacity=0.5)
+    host.add_tile_layer("https://x.test/{z}/{x}/{y}.png", "Imagery", attribution="X")
+
+    cog, tiles = (json.loads(call.data) for call in relay.calls)
+    assert cog["method"] == "addCogLayer"
+    assert cog["params"] == {
+        "name": "DEM",
+        "url": "https://x.test/dem.tif",
+        "options": {"opacity": 0.5, "colormap": "terrain"},
+    }
+    assert tiles["method"] == "addTileLayer"
+    assert tiles["params"]["options"] == {"attribution": "X"}
+
+
+def test_rescale_must_be_a_pair(relay, displays):
+    with pytest.raises(ValueError, match="min, max"):
+        notebook_client.HostMap().add_raster(b"II*\x00", rescale=(0,))
+
+
+def test_add_raster_rejects_a_raw_array(relay, displays):
+    with pytest.raises(TypeError, match="GeoTIFF bytes"):
+        notebook_client.HostMap().add_raster([1, 2, 3])
+
+
+def test_add_layer_warning_points_at_the_caller(relay, displays):
+    relay.listeners = 0
+
+    with pytest.warns(notebook_client.GeoLibreNotConnectedWarning) as caught:
+        notebook_client.HostMap().add_cog("https://x.test/dem.tif")
+
+    assert caught[0].filename == __file__
+
+
+def test_run_whitebox_tool_is_fire_and_forget(relay, displays):
+    notebook_client.HostMap().run_whitebox_tool("slope", input="layer-1")
+
+    assert json.loads(relay.calls[0].data) == {
+        "type": "geolibre:command",
+        "requestId": "",
+        "method": "runWhiteboxTool",
+        "params": {"id": "slope", "params": {"input": "layer-1"}},
+    }
+
+
 def test_warns_when_no_window_is_listening(relay, displays):
     relay.listeners = 0
 
@@ -294,6 +356,8 @@ def test_add_geojson_does_not_resend_after_a_result_timeout(relay, displays):
 
     assert layer_id is None
     assert displays == []
+    assert len(relay.calls) == 1
+    assert json.loads(relay.calls[0].data)["timeoutSeconds"] == 60.0
     # The warning must blame the caller's line, not notebook_client's internals,
     # so it points at the user's cell and repeats per cell.
     assert caught[0].filename == __file__
@@ -384,3 +448,54 @@ def test_read_back_reports_an_unreachable_relay_as_such(relay):
 
     with pytest.raises(RuntimeError, match="could not be reached"):
         notebook_client.HostMap().list_layers()
+
+
+def test_notebook_budgets_match_relay():
+    """Standalone kernels and both relay hosts use the same command budgets."""
+    from geolibre_server import relay_protocol
+
+    assert (
+        notebook_client._METHOD_RESULT_TIMEOUT_SECONDS
+        == relay_protocol.METHOD_RESULT_TIMEOUT_SECONDS
+    )
+    assert notebook_client._RELAY_TIMEOUT_SECONDS == relay_protocol.DEFAULT_RESULT_TIMEOUT_SECONDS
+
+
+@pytest.mark.parametrize(
+    "method",
+    [
+        "listLayers",
+        "getLayerFeatures",
+        "toImage",
+        "addGeoJsonLayer",
+        "addRasterBytes",
+        "runAlgorithm",
+        "runModelBuilder",
+    ],
+)
+def test_correlated_request_socket_outlasts_result_budget(monkeypatch, method):
+    """Long-running commands receive their full budget before the socket expires.
+
+    Args:
+        monkeypatch: The pytest patch fixture.
+        method: A read-back or long-running scripting command.
+    """
+    waits = []
+
+    def respond(request, timeout):
+        """Record the command budget and simulate a successful response.
+
+        Args:
+            request: The outgoing relay request.
+            timeout: The socket deadline in seconds.
+
+        Returns:
+            A valid relay response carrying the command result.
+        """
+        waits.append((json.loads(request.data)["timeoutSeconds"], timeout))
+        return FakeResponse(b'{"delivered":1,"ok":true,"value":"result"}')
+
+    monkeypatch.setattr(notebook_client.urllib.request, "urlopen", respond)
+    assert notebook_client._request_from_relay("http://127.0.0.1/relay", method) == "result"
+    expected = notebook_client._METHOD_RESULT_TIMEOUT_SECONDS.get(method, 5.0)
+    assert waits == [(expected, expected + 1)]

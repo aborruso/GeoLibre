@@ -1,4 +1,4 @@
-import type { GeoLibreLayer } from "@geolibre/core";
+import { DRAPE_AS_VECTOR_TILES, type GeoLibreLayer } from "@geolibre/core";
 import { Map as MapLibreMap } from "maplibre-gl";
 import {
   CESIUM_IMAGE_BITMAP_OPTIONS,
@@ -86,6 +86,45 @@ export function isDrapedLayer(layer: GeoLibreLayer): boolean {
   return Array.isArray(layer.source?.tiles) && layer.source.tiles.length > 0;
 }
 
+/** Metadata the 2D sync reads as "a control owns this layer's native layers". */
+const CONTROL_OWNED_METADATA = [
+  "externalNativeLayer",
+  "customLayerType",
+  "nativeLayerIds",
+  "nativeFillExtrusion",
+  "controlOwnsPaint",
+] as const;
+
+/** {@link drapeRecord}'s copies, keyed by the store record they were made from. */
+const drapeRecords = new WeakMap<GeoLibreLayer, GeoLibreLayer>();
+
+/**
+ * The record the drape's hidden map syncs for `layer`: the layer itself, or,
+ * for a {@link DRAPE_AS_VECTOR_TILES} row, a copy without the control-owned
+ * markers and with extrusion off, so the 2D sync builds its flat fill, line
+ * and circle layers from the record's style. Records are memoised so an
+ * unchanged layer keeps its identity across syncs, which the hidden map's diff
+ * relies on.
+ */
+export function drapeRecord(layer: GeoLibreLayer): GeoLibreLayer {
+  if (layer.type !== "vector-tiles" || layer.metadata?.[DRAPE_AS_VECTOR_TILES] !== true)
+    return layer;
+  let record = drapeRecords.get(layer);
+  if (!record) {
+    const metadata = { ...layer.metadata };
+    for (const key of CONTROL_OWNED_METADATA) delete metadata[key];
+    delete metadata[DRAPE_AS_VECTOR_TILES];
+    // The drape is flat: a saved 3D row would otherwise swap its fill, line
+    // and circle layers for a fill-extrusion the drape cannot show.
+    const style = layer.style?.extrusionEnabled
+      ? { ...layer.style, extrusionEnabled: false }
+      : layer.style;
+    record = { ...layer, metadata, style };
+    drapeRecords.set(layer, record);
+  }
+  return record;
+}
+
 /**
  * What a change has to touch to re-render the drape: the layers' identity,
  * order, visibility, opacity, style, source, and the metadata the 2D sync
@@ -120,6 +159,7 @@ function layerSignature(layer: GeoLibreLayer): string {
       layer.metadata,
       layer.sourcePath,
       layer.quickFilters,
+      layer.levelFilter,
       layer.filterExpression,
       layer.timeFilter,
       layer.embedFilter,
@@ -281,7 +321,7 @@ export class MapLibreDrape {
       () => {
         if (this.destroyed || generation !== this.generation) return;
         try {
-          this.host.layerSync.sync(layers);
+          this.host.layerSync.sync(layers.map(drapeRecord));
         } catch (error) {
           // A layer MapLibre rejects (a bad filter or paint expression from a
           // hand-authored project) is reported like any other layer error

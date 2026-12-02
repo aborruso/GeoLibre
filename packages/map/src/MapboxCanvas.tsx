@@ -8,8 +8,10 @@ import {
   IDENTIFY_ALL_LAYERS_ID,
   identifyAllIncludes,
   isDuckDBQueryLayer,
+  isMapClickClaimed,
   isPopupClickEnabled,
-  isPopupHoverEnabled,
+  comparePinFor,
+  wantsHoverTooltip,
   NETCDF_IMAGE_SOURCE_KIND,
   redactUrlCredentials,
   resolveLayerCapabilities,
@@ -31,6 +33,8 @@ import {
 } from "./map-identify-lifecycle";
 import type { MapDiagnosticEvent } from "./map-diagnostic";
 import { MapboxEngine, redactMapboxError } from "./mapbox-engine";
+import { transformMapboxCogDemRequest } from "./mapbox-cog-terrain";
+import { loadMapboxGl } from "./mapbox-gl-loader";
 import { prepareMapboxStandard } from "./mapbox-standard-style";
 import { styleUsesUnsupportedSource } from "./gl-style-compiler";
 import { resolveMapStyle } from "./basemap-style";
@@ -61,15 +65,19 @@ import {
 } from "./identify-edit-actions";
 import {
   duckDBBridge,
-  fetchWmsIdentifyProperties,
+  fetchServiceIdentifyProperties,
   isAbortError,
   isPixelIdentifyLayer,
+  isArcGISImageServiceLayer,
+  isServiceIdentifyLayer,
   isWmsLayer,
   isWmsQueryable,
   pixelIdentifyProperties,
   timeSliderBridge,
 } from "./identify-sources";
 import type { MapCanvasRasterIdentify } from "./raster-identify";
+import "maplibre-gl-layer-control/style.css";
+import "./layer-control-overrides.css";
 
 export interface MapboxCanvasProps {
   accessToken: string;
@@ -126,10 +134,9 @@ export function MapboxCanvas({
       }
     };
     setError(null);
-    void Promise.all([import("mapbox-gl"), import("mapbox-gl/dist/mapbox-gl.css")])
-      .then(async ([module]) => {
+    void loadMapboxGl()
+      .then(async (gl) => {
         if (cancelled || !container.current) return;
-        const gl = module.default;
         const state = useAppStore.getState();
         const pane = state.secondaryMapViews.find((p) => p.id === viewId);
         const view =
@@ -168,6 +175,9 @@ export function MapboxCanvas({
           attributionControl: false,
           preserveDrawingBuffer: true,
           trackResize: false,
+          // mapbox-gl v3 awaits async transformRequest hooks in RequestManager.
+          transformRequest:
+            transformMapboxCogDemRequest as unknown as mapboxgl.TransformRequestFunction,
         });
         engine = new MapboxEngine(map, gl, accessToken, {
           // Split/grid panes share the primary pane's layer control; a second
@@ -295,6 +305,9 @@ export function MapboxCanvas({
                   : next.mapView,
               );
             }
+            if (!viewId && (!previous || next.ui.showEdgeLengths !== previous.ui.showEdgeLengths)) {
+              current.setEdgeLengthLabels(next.ui.showEdgeLengths);
+            }
             if (
               !viewId &&
               (!previous ||
@@ -381,6 +394,9 @@ export function MapboxCanvas({
         cleanupTasks.push(unsubscribe);
         const stopHoverWatch = useAppStore.subscribe((state, previous) => {
           if (!state.hoverTooltipsEnabled && previous.hoverTooltipsEnabled) removeHoverTooltip();
+          // A comparison drawn against the old pin (or none) must not outlive
+          // the change under a motionless cursor; the next move redraws.
+          else if (state.comparePin !== previous.comparePin) removeHoverTooltip();
         });
         cleanupTasks.push(stopHoverWatch);
         if (!viewId) {
@@ -476,6 +492,11 @@ export function MapboxCanvas({
           photoCursor = active;
           map.getCanvas().style.cursor = active ? "pointer" : "";
         };
+        /** The pinned feature a hovered one of `layerId` is compared with, if any. */
+        const compareFor = (layerId: string) => {
+          const pin = comparePinFor(layerId, useAppStore.getState());
+          return pin ? { pin, labels: identifyAllLabelsRef.current.compare } : null;
+        };
         /** Visible layers that show a hover tip, and the geotagged-photo layers. */
         const pointerTargets = () => {
           const next = useAppStore.getState();
@@ -486,7 +507,7 @@ export function MapboxCanvas({
           return {
             hover: new Map(
               visible
-                .filter((layer) => next.hoverTooltipsEnabled && isPopupHoverEnabled(layer.popup))
+                .filter((layer) => wantsHoverTooltip(layer, next))
                 .map((layer) => [layer.id, layer]),
             ),
             photos: new Set(
@@ -531,9 +552,14 @@ export function MapboxCanvas({
                   popup: layer.popup,
                   fieldVisibility: layer.fieldVisibility,
                   feature: hit.geometry
-                    ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
+                    ? {
+                        type: "Feature",
+                        properties: hit.properties,
+                        geometry: hit.geometry,
+                      }
                     : null,
                   zoom: map.getZoom(),
+                  compare: compareFor(layer.id),
                 })
               : null;
           if (!content) {
@@ -762,6 +788,7 @@ export function MapboxCanvas({
           const asyncLayers = eligibleLayers.filter(
             (candidate) =>
               (isWmsLayer(candidate) && isWmsQueryable(candidate)) ||
+              isArcGISImageServiceLayer(candidate) ||
               isPixelIdentifyLayer(candidate) ||
               candidate.type === "cog" ||
               candidate.metadata.sourceKind === NETCDF_IMAGE_SOURCE_KIND,
@@ -775,18 +802,21 @@ export function MapboxCanvas({
           const zoom = map.getZoom();
           identifyAsync(
             lngLat,
-            createIdentifyPopupElement(labels.loadingTitle, { status: labels.loading }),
+            createIdentifyPopupElement(labels.loadingTitle, {
+              status: labels.loading,
+            }),
             identifyPopupShellMaxWidth(undefined),
             async (signal) => {
               const asyncHits = await Promise.all(
                 asyncLayers.map(async (candidate): Promise<GlobalIdentifyHit | null> => {
                   try {
-                    if (isWmsLayer(candidate)) {
-                      const result = await fetchWmsIdentifyProperties(
+                    if (isServiceIdentifyLayer(candidate)) {
+                      const result = await fetchServiceIdentifyProperties(
                         candidate,
                         lngLat,
                         zoom,
                         signal,
+                        { labels },
                       );
                       if (
                         !result ||
@@ -797,6 +827,7 @@ export function MapboxCanvas({
                         layer: candidate,
                         properties: result.properties,
                         featureId: result.featureId == null ? null : String(result.featureId),
+                        ...(isArcGISImageServiceLayer(candidate) ? { title: labels.pixel } : {}),
                       };
                     }
                     // Before the pixel branch on purpose: the NetCDF dialog
@@ -820,7 +851,9 @@ export function MapboxCanvas({
                           }
                         : null;
                     }
-                    const result = await identifyRaster?.(candidate, lngLat, { signal });
+                    const result = await identifyRaster?.(candidate, lngLat, {
+                      signal,
+                    });
                     return result
                       ? {
                           layer: candidate,
@@ -875,7 +908,9 @@ export function MapboxCanvas({
             store.selectFeature(null);
             identifyAsync(lngLat, message(labels.loading), maxWidth, async (signal) => {
               try {
-                const result = await identifyPixelAt(layer.id, lngLat, { signal });
+                const result = await identifyPixelAt(layer.id, lngLat, {
+                  signal,
+                });
                 // A null result is a click off the image grid: a miss, not a failure.
                 const content = result
                   ? createIdentifyPopupElement(layer.name, pixelIdentifyProperties(result))
@@ -896,12 +931,14 @@ export function MapboxCanvas({
             showPopupAt(lngLat, message(labels.wmsNotQueryable), maxWidth);
             return true;
           }
-          if (isWmsLayer(layer)) {
+          if (isServiceIdentifyLayer(layer)) {
             store.selectFeature(null);
             const zoom = map.getZoom();
             identifyAsync(lngLat, message(labels.loading), maxWidth, async (signal) => {
               try {
-                const result = await fetchWmsIdentifyProperties(layer, lngLat, zoom, signal);
+                const result = await fetchServiceIdentifyProperties(layer, lngLat, zoom, signal, {
+                  labels,
+                });
                 const content = createIdentifyPopupElement(
                   layer.name,
                   result?.properties ?? {},
@@ -951,7 +988,8 @@ export function MapboxCanvas({
           return false;
         };
         const handleClick = (e: MapEventOf<"click">) => {
-          if (viewId || featureSelection.active.current) return;
+          // A drawing map tool (Measure, the Geo Editor) owns the click.
+          if (viewId || featureSelection.active.current || isMapClickClaimed()) return;
           const next = useAppStore.getState();
           if (!next.identifyLayerId) {
             showPhotoAt(e.lngLat.toArray());

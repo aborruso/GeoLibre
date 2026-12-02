@@ -1,16 +1,37 @@
+export {
+  DEFAULT_GEO_EDITOR_SETTINGS,
+  DEFAULT_GEO_EDITOR_SNAP_TOLERANCE_PX,
+  GEO_EDITOR_SNAP_TOLERANCE_RANGE,
+  geoEditorSnapTolerancePx,
+  normalizeGeoEditorSettings,
+  isGeoEditorFieldName,
+  type GeoEditorSettings,
+  type GeoEditorAttributeField,
+} from "./geo-editor-settings";
 export * from "./types";
+export * from "./tile-address";
 export * from "./diagram";
 export * from "./marker-shape";
 export * from "./hyperlink";
 export * from "./photo";
 export * from "./ellipsoids";
+export * from "./geodesic";
+export {
+  solarEphemeris,
+  subsolarPoint,
+  sunPosition,
+  type SolarEphemeris,
+  type SunPosition,
+} from "./solar-position";
 export * from "./regional-basemaps";
 export * from "./cesium-imagery";
 export * from "./arcgis-projection";
 export * from "./map-crs";
 export * from "./geojson-z";
+export * from "./antimeridian";
 export * from "./color-ramp";
 export * from "./paths";
+export * from "./imported-document-paths";
 export * from "./routing";
 export * from "./polyline";
 export * from "./vector-color";
@@ -20,23 +41,32 @@ export * from "./document-locale";
 export * from "./label-number-format";
 export * from "./external-native-paint";
 export * from "./attribute-form";
+export * from "./qgis-expression";
 export * from "./layer-descriptive-metadata";
+export * from "./map-click-claims";
 export * from "./popup";
+export * from "./compare";
 export * from "./joins";
 export * from "./virtual-fields";
 export * from "./quick-filters";
 export * from "./layer-filters";
+export * from "./level-filter";
+export * from "./zip-directory";
+export * from "./imdf-detect";
 export * from "./capabilities";
 export * from "./deployment-capabilities";
+export * from "./saved-views";
 export * from "./selection";
 export * from "./selection-actions";
 export * from "./scale-units";
 export * from "./elevation";
 export * from "./camera-altitude";
 export * from "./project";
+export * from "./i3s-building-state";
 export * from "./project-diff";
 export * from "./style-library";
 export * from "./layer-library";
+export * from "./remote-geojson";
 export * from "./layer-defaults";
 export * from "./layer-style-clipboard";
 export * from "./layer-style-file";
@@ -78,6 +108,10 @@ export {
   resolveIdentifyTarget,
   projectPathLabel,
   registerProjectRestoreHistory,
+  notifyHistoryDelegateChanged,
+  setHistoryDelegate,
+  type HistoryDelegate,
+  reserveLayerSourceRemoval,
   subscribeProjectRestoreHistory,
   redo,
   undo,
@@ -85,6 +119,8 @@ export {
   useAppStore,
   useAppCapability,
   type AppState,
+  type AttributeTableDrafts,
+  type AttributeTableDraftTarget,
   type ConversionToolKind,
   type GpsStatusFix,
   type NetworkToolKind,
@@ -94,12 +130,14 @@ export {
 } from "./store";
 export {
   NO_LAYERS,
+  createLayerSliceSelector,
   selectLayerById,
   selectLayerIds,
   selectLayerSummaries,
   selectLayersWhen,
   useLayer,
   useLayerIds,
+  useLayerSlices,
   useLayerSummaries,
   useLayersWhen,
   type LayerSummary,
@@ -144,10 +182,15 @@ export {
   nominatimResultToFeature,
   nominatimReverseResultToDisplay,
   csvRowsToGeocodeRequests,
+  csvRowsToStructuredGeocodeRequests,
+  matchCsvColumnsToLocatorFields,
   geocodeForward,
   geocodeSuggest,
   parseArcGISSuggestions,
   arcgisLocatorInputField,
+  arcgisLocatorStructuredFields,
+  arcgisLocatorRequiresStructuredInput,
+  sanitizeArcGISStructuredFields,
   geocodeReverse,
   setGeocodingFetch,
   setGeocodingTokenProvider,
@@ -166,6 +209,8 @@ export {
   type GeocodingProvider,
   type GeocodingProviderId,
   type GeocodingPreferenceInput,
+  normalizeGeocodeBbox,
+  type GeocodeBbox,
   type GeocodeMatch,
   type GeocodeSuggestion,
   type GeocodeStatus,
@@ -276,7 +321,9 @@ export {
   datumShiftFor,
   installCogTilerDatumShift,
   withDatumShift,
+  normalizeProj4Definition,
   withGeoKeysDatumShift,
+  withWktDatumShift,
 } from "./datum-shift";
 
 export {
@@ -287,3 +334,5 @@ export {
 } from "./cog-jpeg-tables";
 
 export * from "./geoarrow";
+export * from "./vector-dataset-store";
+export * from "./reactive-dataflow";

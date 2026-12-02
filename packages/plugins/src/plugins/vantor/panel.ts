@@ -2,6 +2,7 @@ import type { EventInfo, StacItem, ItemProperties, VantorTranslate } from "./typ
 import { formatDate } from "./utils";
 import { StacClient } from "./stac-client";
 import type { CogRenderEngine } from "./cog-layer";
+import { withSelectChevron } from "../../panel-dom";
 
 export type PanelEventType =
   | "search"
@@ -121,11 +122,11 @@ export class PanelUI extends EventTarget {
     // Open button — only visible when collapsed
     const openBtn = this.el("button", "vantor-panel__open-btn");
     openBtn.type = "button";
-    this.localizeAttribute(openBtn, "aria-label", "vantor.openPanel", "Open Vantor STAC Explorer");
+    this.localizeAttribute(openBtn, "aria-label", "vantor.openPanel", "Open Vantor STAC explorer");
     const openIcon = this.el("span", "maplibregl-ctrl-icon vantor-panel__open-icon");
     openIcon.setAttribute("aria-hidden", "true");
     openBtn.appendChild(openIcon);
-    this.localizeAttribute(openBtn, "title", "vantor.openPanel", "Open Vantor STAC Explorer");
+    this.localizeAttribute(openBtn, "title", "vantor.openPanel", "Open Vantor STAC explorer");
     openBtn.addEventListener("click", () => {
       this.collapsed = false;
       this.panelDiv.classList.remove("vantor-panel--collapsed");
@@ -138,7 +139,7 @@ export class PanelUI extends EventTarget {
     // Header
     const header = this.el("div", "vantor-panel__header");
     const h3 = document.createElement("h3");
-    this.localizeText(h3, "vantor.title", "Vantor STAC Explorer");
+    this.localizeText(h3, "vantor.title", "Vantor STAC explorer");
     header.appendChild(h3);
     this.contentDiv.appendChild(header);
 
@@ -233,11 +234,11 @@ export class PanelUI extends EventTarget {
     eventField.appendChild(eventLabel);
 
     const eventRow = this.el("div", "vantor-panel__select-row");
-    this.eventSelect = document.createElement("select");
+    this.eventSelect = withSelectChevron(document.createElement("select"));
     this.eventSelect.id = "vantor-event-select";
     const loadingOption = document.createElement("option");
     loadingOption.value = "";
-    this.localizeText(loadingOption, "vantor.loadingEvents", "Loading events...");
+    this.localizeText(loadingOption, "vantor.loadingEvents", "Loading events…");
     this.eventSelect.appendChild(loadingOption);
     eventRow.appendChild(this.eventSelect);
 
@@ -258,7 +259,7 @@ export class PanelUI extends EventTarget {
     this.localizeText(phaseLabel, "vantor.phase", "Phase");
     phaseField.appendChild(phaseLabel);
 
-    this.phaseSelect = document.createElement("select");
+    this.phaseSelect = withSelectChevron(document.createElement("select"));
     this.phaseSelect.id = "vantor-phase-select";
     for (const [value, key, text] of [
       ["all", "vantor.phaseAll", "All"],
@@ -280,7 +281,7 @@ export class PanelUI extends EventTarget {
     this.localizeText(engineLabel, "vantor.renderingEngine", "Rendering engine");
     engineField.appendChild(engineLabel);
 
-    this.renderEngineSelect = document.createElement("select");
+    this.renderEngineSelect = withSelectChevron(document.createElement("select"));
     this.renderEngineSelect.id = "vantor-render-engine-select";
     for (const [value, key, text] of [
       ["maplibre-gl-raster", "vantor.engineGpu", "GPU (faster)"],
@@ -303,7 +304,7 @@ export class PanelUI extends EventTarget {
     const checkLabel = this.el("label", "vantor-panel__checkbox-label");
     checkLabel.appendChild(this.useExtentCheckbox);
     const checkSpan = document.createElement("span");
-    this.localizeText(checkSpan, "vantor.useMapExtent", "Use Map Extent");
+    this.localizeText(checkSpan, "vantor.useMapExtent", "Use map extent");
     checkLabel.appendChild(checkSpan);
     spatialField.appendChild(checkLabel);
     section.appendChild(spatialField);
@@ -371,7 +372,7 @@ export class PanelUI extends EventTarget {
     const selectControls = this.el("div", "vantor-panel__select-controls");
     const selectAllBtn = this.el("button", "vantor-panel__btn vantor-panel__btn--small");
     selectAllBtn.type = "button";
-    this.localizeText(selectAllBtn, "vantor.selectAll", "Select All");
+    this.localizeText(selectAllBtn, "vantor.selectAll", "Select all");
     selectAllBtn.addEventListener("click", () => {
       this.setAllChecked(true);
       this.emit("select-all");
@@ -380,7 +381,7 @@ export class PanelUI extends EventTarget {
 
     const deselectAllBtn = this.el("button", "vantor-panel__btn vantor-panel__btn--small");
     deselectAllBtn.type = "button";
-    this.localizeText(deselectAllBtn, "vantor.deselectAll", "Deselect All");
+    this.localizeText(deselectAllBtn, "vantor.deselectAll", "Deselect all");
     deselectAllBtn.addEventListener("click", () => {
       this.setAllChecked(false);
       this.emit("deselect-all");
@@ -789,7 +790,7 @@ export class PanelUI extends EventTarget {
 
   private updateSearchButtonLabel(): void {
     this.searchBtn.textContent = this.loading
-      ? this.t("vantor.searching", "Searching...")
+      ? this.t("vantor.searching", "Searching…")
       : this.t("vantor.search", "Search");
   }
 

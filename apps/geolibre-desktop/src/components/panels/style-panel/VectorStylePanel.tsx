@@ -1,6 +1,7 @@
 import {
   isStyleLibraryTargetLayer,
   styleValue,
+  supportsServerSavedViews,
   useAppStore,
   type GeoLibreLayer,
   type LabelStyle,
@@ -11,8 +12,10 @@ import { Button, Label, ScrollArea, Separator } from "@geolibre/ui";
 import {
   arcgisUnsupportedStyleSettings,
   mapboxUnsupportedStyleSettings,
+  rendererCapabilities,
   type MapEngine,
 } from "@geolibre/map";
+import { pmtilesLayerDrawsLineDecorations } from "@geolibre/map/pmtiles-layer";
 import { ClipboardType, Palette, PanelRightClose } from "lucide-react";
 import type { ReactNode, RefObject } from "react";
 import { useTranslation } from "react-i18next";
@@ -22,9 +25,11 @@ import { EditorTrackingSection } from "../EditorTrackingSection";
 import { LayerJoinsSection } from "../LayerJoinsSection";
 import { PasteStyleDialog } from "../PasteStyleDialog";
 import { PopupSection } from "../PopupSection";
+import { FloorPickerSection } from "../../floor-picker/FloorPickerSection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
+import { SavedViewSection } from "../SavedViewSection";
 import { VirtualFieldsSection } from "../VirtualFieldsSection";
-import { STYLE_PANEL_ASIDE_CLASS } from "./constants";
+import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
 import { DiagramSection } from "./DiagramSection";
 import { Elevation3dControls } from "./Elevation3dControls";
 import { ExtrusionControls } from "./ExtrusionControls";
@@ -139,6 +144,7 @@ export function VectorStylePanel({
   mapReadyGeneration,
 }: VectorStylePanelProps) {
   const { t } = useTranslation();
+  const primaryRenderer = useAppStore((state) => state.primaryRenderer);
   const setLayerStyle = useAppStore((s) => s.setLayerStyle);
   const setStyleManagerOpen = useAppStore((s) => s.setStyleManagerOpen);
   const updateLayer = useAppStore((s) => s.updateLayer);
@@ -178,23 +184,25 @@ export function VectorStylePanel({
     hasVectorPaintControls && !extrusionEnabled && !controlPainted && geometryFlags.hasPolygon;
   const showMarkerControls =
     hasVectorPaintControls && supportsPointRenderer && pointRenderer === "single";
-  // The symbology-pack renders (inverted mask, line decorations, geometry
-  // generator) are drawn by the core GeoJSON render path
-  // (applyVectorDataRenderLayers), so they don't apply to vector tiles,
-  // external deck layers, or control-painted (external native) layers — hide
-  // the controls there rather than offer a silent no-op.
+  // Inverted masks and geometry generators use the core GeoJSON render path
+  // (applyVectorDataRenderLayers). Their controls require store-owned GeoJSON.
+  // Line decorations additionally support vector PMTiles on style-spec engines.
   const supportsDerivedGeometry =
     layer.type === "geojson" &&
     !!layer.geojson &&
     !hasExternalDeckLayer(layer) &&
     !hasExternalNativeLayers(layer);
+  // Vector PMTiles archives get the same decorations from their own sync path
+  // (syncPMTilesLineDecorations in @geolibre/map).
   const showLineDecorationControls =
     hasVectorPaintControls &&
     !extrusionEnabled &&
-    layer.type === "geojson" &&
-    !!layer.geojson &&
-    !hasExternalDeckLayer(layer) &&
-    !hasExternalNativeLayers(layer) &&
+    ((layer.type === "geojson" &&
+      !!layer.geojson &&
+      !hasExternalDeckLayer(layer) &&
+      !hasExternalNativeLayers(layer)) ||
+      (pmtilesLayerDrawsLineDecorations(layer) &&
+        rendererCapabilities(primaryRenderer).styleSpec)) &&
     (geometryFlags.hasLine || geometryFlags.hasPolygon);
   const showGeneratorControls =
     hasVectorPaintControls && !extrusionEnabled && supportsDerivedGeometry;
@@ -265,6 +273,11 @@ export function VectorStylePanel({
       layer={layer}
       labels={labels}
       updateLabels={updateLabels}
+      hasPolygons={geometryFlags.hasPolygon}
+      supportsPolygonAnchors={
+        (mapControllerRef.current?.capabilities ?? rendererCapabilities(primaryRenderer))
+          .nativeMapInstance
+      }
       vectorStylePropertyOptions={vectorStylePropertyOptions}
       setExpressionBuilderTarget={setExpressionBuilderTarget}
     />
@@ -361,7 +374,7 @@ export function VectorStylePanel({
           </ul>
         </div>
       )}
-      <ScrollArea className="flex-1">
+      <ScrollArea className={STYLE_PANEL_SCROLL_CLASS}>
         {/* Padding lives on the inner content (not the ScrollArea root) with
             extra right clearance so the overlay scrollbar never covers the
             right edge of a control (e.g. the "Transparent" label). */}
@@ -501,6 +514,15 @@ export function VectorStylePanel({
               />
             </>
           ) : null}
+          {/* The floor picker reads the floors from the layer's own features, so it
+              needs them in the store. Same gate as Quick filters: a custom or deck.gl
+              layer takes no MapLibre filter, so a floor choice could not narrow it. */}
+          {hasQuickFilterControls && layer.geojson ? (
+            <>
+              <Separator />
+              <FloorPickerSection key={`fp-${layer.id}`} layer={layer} />
+            </>
+          ) : null}
           {/* Persistent attribute joins need the layer's features in the store
               (layer.geojson); tile/service layers without an inline attribute
               table cannot be a join target. */}
@@ -544,6 +566,15 @@ export function VectorStylePanel({
             <>
               <Separator />
               <EditorTrackingSection key={`et-${layer.id}`} layer={layer} />
+            </>
+          ) : null}
+          {/* Saved views apply only to server-backed per-request layers
+              (such as PostGIS tables served through the sidecar). Client-resident
+              layers cannot enforce a server predicate and never show this section. */}
+          {supportsServerSavedViews(layer) ? (
+            <>
+              <Separator />
+              <SavedViewSection key={`sv-${layer.id}`} layer={layer} />
             </>
           ) : null}
         </div>

@@ -1,7 +1,11 @@
+import type { GeoEditorSettings } from "./geo-editor-settings";
 import type { FeatureCollection } from "geojson";
 import type { GeoArrowBatch } from "./geoarrow";
 export type { GeoArrowBatch };
+import type { AppParameter, LayerDerivation } from "./reactive-dataflow";
+export type { AppParameter, LayerDerivation };
 import type { PrintLayoutConfig } from "./print-layout-config";
+import projectConstants from "./project-constants.json";
 
 export const OPENFREEMAP_BASEMAPS = [
   {
@@ -55,7 +59,10 @@ export const DEFAULT_BASEMAP = "https://tiles.openfreemap.org/styles/liberty";
 
 export const BLANK_BASEMAP = "";
 
-export const PROJECT_VERSION = "0.2.0";
+export const PROJECT_VERSION: string = projectConstants.PROJECT_VERSION;
+
+/** Built-in plugin IDs that support project-state persistence (`getProjectState` / `applyProjectState`). */
+export const PLUGIN_STATE_IDS: readonly string[] = projectConstants.PLUGIN_STATE_IDS;
 
 /**
  * Every layer type, as a runtime list so untrusted input (an imported Layer
@@ -226,6 +233,22 @@ export type GeometryGeneratorType = "none" | "centroid" | "bounding-box" | "conv
 export type StrokeWidthUnit = "pixels" | "meters";
 
 /**
+ * The named dash patterns the Style panel offers for {@link LayerStyle.strokeDash},
+ * in MapLibre `line-dasharray` units (multiples of the line width). `solid` is
+ * the empty pattern. QGIS pen styles map onto the same names.
+ */
+export const STROKE_DASH_PRESETS = {
+  solid: [],
+  dashed: [4, 2],
+  dotted: [1, 2],
+  "dash-dot": [4, 2, 1, 2],
+  "long-dash": [8, 3],
+} as const satisfies Record<string, readonly number[]>;
+
+/** A named entry of {@link STROKE_DASH_PRESETS}. */
+export type StrokeDashPreset = keyof typeof STROKE_DASH_PRESETS;
+
+/**
  * The chart drawn on top of each feature by the diagram renderer (QGIS-style
  * diagram symbology), or `"none"` when diagrams are off. Diagrams visualize
  * several numeric attributes per feature at once — e.g. election results by
@@ -273,6 +296,27 @@ export interface LabelStyle {
   expression: string;
   /** `"point"` labels at the feature/centroid; `"line"` places them along lines. */
   placement: "point" | "line";
+  /**
+   * With `"line"` placement, cut a gap in the line under each label and set
+   * the text in it, the way topographic maps print contour values, so the
+   * label reads without a halo. Applies to line layers drawn from inline
+   * GeoJSON in the MapLibre view; elsewhere labels follow the line as usual.
+   */
+  lineGap: boolean;
+  /** Line removed on each side of the text when {@link lineGap} is on, in pixels. */
+  lineGapPadding: number;
+  /**
+   * Distance between repeated labels along one line, in pixels (MapLibre
+   * `symbol-spacing` for line placement).
+   */
+  lineSpacing: number;
+  /**
+   * With `"point"` placement, label each polygon feature once, inside its
+   * largest part (as QGIS does), instead of once per part and again in every
+   * map tile the polygon spans. Applies to layers drawn from inline GeoJSON in
+   * the MapLibre view. Turning it off restores MapLibre's own placement.
+   */
+  onePerPolygon: boolean;
   /** Label text size in pixels. */
   size: number;
   /** CSS color string for the label text. */
@@ -442,6 +486,21 @@ export interface LayerStyle {
    *   point/circle outlines remain pixel-based.
    */
   strokeWidthUnit: StrokeWidthUnit;
+  /**
+   * Opacity (0..1) of lines, polygon outlines and point outlines, applied on
+   * top of the layer opacity, so a translucent outline can sit over an opaque
+   * fill. A per-feature simplestyle `stroke-opacity` replaces it for features
+   * that carry one, as `fill-opacity` replaces {@link fillOpacity}.
+   */
+  strokeOpacity: number;
+  /**
+   * Dash pattern of lines and polygon outlines: alternating dash and gap
+   * lengths in multiples of the stroke width, as MapLibre's `line-dasharray`
+   * takes them. Empty draws a solid line. See {@link STROKE_DASH_PRESETS}.
+   */
+  strokeDash: number[];
+  /** Blur in pixels applied to lines and polygon outlines; 0 keeps them sharp. */
+  strokeBlur: number;
   fillOpacity: number;
   circleRadius: number;
   textColor: string;
@@ -455,9 +514,29 @@ export interface LayerStyle {
   extrusionHeightProperty: string;
   extrusionHeightScale: number;
   extrusionBase: number;
+  /**
+   * Attribute whose value, times {@link extrusionBaseScale}, is added to
+   * {@link extrusionBase} per feature, so one layer can stack floors from a
+   * `level` field. Empty keeps the flat base. Like the height, the base is an
+   * altitude in metres, not a thickness: the roof still comes from the height.
+   */
+  extrusionBaseProperty: string;
+  /** Multiplier for {@link extrusionBaseProperty} (e.g. metres per floor). */
+  extrusionBaseScale: number;
+  /**
+   * When above 0, every feature is this many metres tall on top of its base
+   * (roof = base + floor height), and the height property and expression are
+   * ignored. 0 keeps the height as the roof's altitude.
+   */
+  extrusionFloorHeight: number;
   extrusionAdvancedStyleEnabled: boolean;
   extrusionColorExpression: string;
   extrusionHeightExpression: string;
+  /**
+   * Advanced-mode MapLibre expression for the extrusion base, as JSON. When it
+   * parses it wins over {@link extrusionBase} and {@link extrusionBaseProperty}.
+   */
+  extrusionBaseExpression: string;
   /**
    * When true, a vector layer whose coordinates carry Z values (e.g. a GPX
    * track with elevations) renders in true 3D through the shared deck.gl
@@ -647,124 +726,18 @@ export interface LayerStyle {
   blendMode?: BlendMode;
 }
 
-export const DEFAULT_LAYER_STYLE: LayerStyle = {
-  minZoom: 0,
-  maxZoom: 24,
-  fillColor: "#3b82f6",
-  strokeColor: "#1e40af",
-  strokeWidth: 2,
-  strokeWidthUnit: "pixels",
-  fillOpacity: 0.6,
-  circleRadius: 6,
-  textColor: "#111827",
-  textHaloColor: "#ffffff",
-  textHaloWidth: 2,
-  textSize: 16,
-  labels: {
-    enabled: false,
-    field: "",
-    expression: "",
-    placement: "point",
-    size: 13,
-    color: "#111827",
-    haloColor: "#ffffff",
-    haloWidth: 1.5,
-    minZoom: 0,
-    maxZoom: 24,
-    allowOverlap: false,
-    anchor: "center",
-    offsetX: 0,
-    offsetY: 0,
-    rotation: 0,
-    maxWidth: 10,
-    transform: "none",
-    numberFormatEnabled: false,
-    numberDecimals: 0,
-    numberLocale: "",
-    dedupe: "off",
-    sizeExpression: "",
-    colorExpression: "",
-    opacityExpression: "",
-    visibilityExpression: "",
-    priorityExpression: "",
-  },
-  extrusionEnabled: false,
-  extrusionColor: "#3b82f6",
-  extrusionOpacity: 0.8,
-  extrusionHeightProperty: "height",
-  extrusionHeightScale: 1,
-  extrusionBase: 0,
-  extrusionAdvancedStyleEnabled: false,
-  extrusionColorExpression: "",
-  extrusionHeightExpression: "",
-  elevation3dEnabled: false,
-  elevation3dVerticalScale: 1,
-  elevation3dOffset: 0,
-  vectorStyleMode: "single",
-  vectorStyleProperty: "",
-  vectorStyleClassCount: 5,
-  vectorStyleColorRamp: "viridis",
-  vectorStyleClassificationScheme: "equal-interval",
-  vectorStyleStops: [
-    { value: 0, color: "#dbeafe" },
-    { value: 1, color: "#2563eb" },
-  ],
-  vectorStyleExpression: "",
-  vectorRules: [],
-  proportionalSizeEnabled: false,
-  proportionalSizeProperty: "",
-  proportionalSizeMinValue: 0,
-  proportionalSizeMaxValue: 100,
-  proportionalSizeMinRadius: 4,
-  proportionalSizeMaxRadius: 24,
-  fillPattern: "none",
-  fillPatternColor: "#1e40af",
-  fillPatternSvg: "",
-  markerEnabled: false,
-  markerShape: "circle",
-  markerColor: "#3b82f6",
-  markerSize: 18,
-  markerSvg: "",
-  simpleStyleEnabled: false,
-  diagramType: "none",
-  diagramFields: [],
-  diagramSizeMode: "fixed",
-  diagramSize: 30,
-  diagramSizeProperty: "",
-  diagramMinZoom: 0,
-  diagramDeclutter: false,
-  pointRenderer: "single",
-  heatmapRadius: 30,
-  heatmapIntensity: 1,
-  heatmapColorRamp: "turbo",
-  heatmapWeightProperty: "",
-  clusterRadius: 50,
-  clusterMaxZoom: 14,
-  invertedFillEnabled: false,
-  lineDecoration: "none",
-  lineDecorationColor: "",
-  lineDecorationSize: 12,
-  lineDecorationSpacing: 80,
-  geometryGenerator: "none",
-  geometryGeneratorBufferDistance: 1000,
-  geometryGeneratorBufferProperty: "",
-  geometryGeneratorFillColor: "#f59e0b",
-  geometryGeneratorStrokeColor: "#b45309",
-  geometryGeneratorStrokeWidth: 2,
-  geometryGeneratorOpacity: 0.4,
-  geometryGeneratorCircleRadius: 5,
-  geometryGeneratorSizeProperty: "",
-  geometryGeneratorSizeMinValue: 0,
-  geometryGeneratorSizeMaxValue: 100,
-  geometryGeneratorSizeMinRadius: 4,
-  geometryGeneratorSizeMaxRadius: 24,
-  rasterBrightnessMin: 0,
-  rasterBrightnessMax: 1,
-  rasterSaturation: 0,
-  rasterContrast: 0,
-  rasterHueRotate: 0,
-  blendMode: DEFAULT_BLEND_MODE,
-};
+/**
+ * `metadata` flag of a control-rendered `vector-tiles` record (an external
+ * native layer, painted on the 2D map by its plugin control) whose own
+ * `style` and `source.sourceLayer` describe that paint well enough for the
+ * globe to draw it as a plain vector tile layer. The Overture Maps plugin sets
+ * it: its control adds the PMTiles layers to MapLibre directly, which the
+ * globe's control facade only records, so without this the drape's 2D sync
+ * would see an ordering-only row and draw nothing.
+ */
+export const DRAPE_AS_VECTOR_TILES = "drapeAsVectorTiles";
+
+export const DEFAULT_LAYER_STYLE: LayerStyle = projectConstants.DEFAULT_LAYER_STYLE as LayerStyle;
 
 /**
  * Read a layer style property, falling back to the shared default when the
@@ -860,7 +833,43 @@ export interface LayerJoin {
 }
 
 /** Edit-widget kinds the Attribute Form designer can assign to a field. */
-export type AttributeFormWidget = "text" | "number" | "range" | "checkbox" | "date" | "valueMap";
+export type AttributeFormWidget =
+  | "text"
+  | "number"
+  | "range"
+  | "checkbox"
+  | "date"
+  | "valueMap"
+  | "attachment";
+
+/**
+ * Where a dropdown reads its entries from when they are another layer's rows
+ * (a QGIS Value Relation or Relation Reference). Resolved against that
+ * layer's current features each time a form is shown, so a record added to
+ * the referenced layer is selectable at once.
+ */
+export interface AttributeFormValueRelation {
+  /** Id of the referenced layer in the same project. */
+  layerId: string;
+  /** Property of the referenced features that is stored on this field. */
+  keyField: string;
+  /** Property shown as the entry's label. */
+  labelField?: string;
+  /**
+   * QGIS expression evaluated per referenced feature for the label, used when
+   * there is no {@link labelField} (a Relation Reference shows the referenced
+   * layer's display expression).
+   */
+  labelExpression?: string;
+}
+
+/** A run of fields in a form: a tab or group box in QGIS, or the fields between two. */
+export interface AttributeFormSection {
+  /** Heading shown above the run; empty for none. */
+  title: string;
+  /** Field names, in the order they are shown. */
+  fields: string[];
+}
 
 /** One selectable entry of a `valueMap` widget (stored value + display label). */
 export interface AttributeFormValueMapEntry {
@@ -889,8 +898,14 @@ export interface AttributeFormFieldConfig {
    * exempt: unchecked is a valid state, not a missing value.
    */
   required?: boolean;
-  /** Dropdown entries for the `valueMap` widget. */
+  /**
+   * Dropdown entries for the `valueMap` widget. With a {@link valueRelation}
+   * these are only the fallback used while the referenced layer is missing or
+   * has not loaded.
+   */
   valueMap?: AttributeFormValueMapEntry[];
+  /** Read the dropdown's entries from another layer's features. */
+  valueRelation?: AttributeFormValueRelation;
   /**
    * Declared storage type of the field. When set, coercion follows it instead
    * of guessing from the value map (a text field whose codes are "1" and "2"
@@ -921,11 +936,26 @@ export interface AttributeFormFieldConfig {
    * Empty/invalid expressions fail open so a typo cannot hide data entry.
    */
   visibilityExpression?: string;
+  /**
+   * Expression that pre-fills the field when a new feature is captured, in
+   * the QGIS expression subset `qgis-expression.ts` evaluates: `now()`,
+   * `uuid()`, `"site" || '-' || format_date(now(), 'yyyyMMdd')`, or a GPS
+   * variable such as `@position_horizontal_accuracy`. An expression that
+   * cannot be evaluated leaves the field empty.
+   */
+  defaultValue?: string;
 }
 
 /** The Attribute Form designer's whole per-layer configuration. */
 export interface AttributeFormConfig {
   fields: AttributeFormFieldConfig[];
+  /**
+   * Runs of fields the capture form shows in order, each under its title. A
+   * run with an empty title has no heading (fields that sit between two
+   * groups). A field no section lists is shown after them. Absent means one
+   * flat list.
+   */
+  sections?: AttributeFormSection[];
 }
 
 /** Point of contact recorded in a layer's {@link LayerDescriptiveMetadata}. */
@@ -1156,6 +1186,13 @@ export interface LayerQuickFilter {
    * filter rather than emptying the map.
    */
   values?: (string | number | boolean)[];
+  /**
+   * `categorical`: also keep features whose value is blank (a missing
+   * property, `null`, or an empty string), the ones the Dashboard charts group
+   * as "(blank)". Kept apart from `values` so it can never collide with a real
+   * value that happens to read "(blank)". On its own it keeps only the blanks.
+   */
+  includeBlank?: boolean;
   /** `range`: inclusive bounds. `null`/omitted leaves that side open. */
   min?: number | null;
   max?: number | null;
@@ -1171,6 +1208,39 @@ export interface LayerQuickFilter {
   operator?: QuickFilterTextOperator;
   /** `text`: the needle. Blank means no constraint. */
   text?: string;
+}
+
+/**
+ * Floor picker (issue #3341): which floors of a multi-level layer are drawn.
+ *
+ * `all` (the default) draws every floor; `only` draws the chosen one; `below`
+ * draws it and every floor under it, the cutaway view of a building with the
+ * upper storeys lifted off.
+ */
+export type LevelFilterMode = "all" | "only" | "below";
+
+/**
+ * A layer linked to the on-map floor picker. The picker lists the levels found
+ * in {@link field} across every linked layer and writes the choice back here.
+ *
+ * {@link values} holds the raw attribute values that match the choice, so the
+ * compiled filter is a plain `in` test every renderer evaluates the same way,
+ * even for OpenStreetMap's multi-level values such as `"0;1"` or `"0-2"`.
+ */
+export interface LayerLevelFilter {
+  /** The feature property that holds the floor, e.g. `level` or `ordinal`. */
+  field: string;
+  /** Which floors are drawn. Defaults to `all`. */
+  mode?: LevelFilterMode;
+  /** The chosen level, as the picker labels it (`"-1"`, `"0"`, `"G"`). */
+  level?: string | null;
+  /**
+   * The raw `field` values that match {@link level} under {@link mode},
+   * resolved from the layer's features when the choice is made. Ignored in
+   * `all` mode. Absent while unresolved, which draws every floor until the
+   * picker resolves it.
+   */
+  values?: (string | number)[];
 }
 
 /** Persisted refresh policy and most recent synchronization result for a layer. */
@@ -1213,20 +1283,65 @@ export interface EditorTrackingConfig {
 export type FieldVisibility = "hidden" | "excluded";
 
 /**
- * Explicit capability flags defining what actions a user/session may perform on a layer.
+ * Resolved boolean capability flags for a layer.
+ */
+export interface LayerCapabilityFlags {
+  /** Can the layer's features or attributes be queried / identified. */
+  query: boolean;
+  /** Can new features be created/added to the layer. */
+  create: boolean;
+  /** Can existing features/attributes be modified. */
+  update: boolean;
+  /** Can features be deleted from the layer. */
+  delete: boolean;
+  /** Can the layer data/symbology be exported/downloaded. */
+  export: boolean;
+}
+
+/**
+ * Explicit capability flags defining what actions a user/session may perform on a layer,
+ * plus an optional server-stored saved view reference for server-backed layers (issue #1675).
  * Any omitted capability falls back to the inferred default behavior for that layer's source.
  */
-export interface LayerCapabilities {
-  /** Can the layer's features or attributes be queried / identified. */
-  query?: boolean;
-  /** Can new features be created/added to the layer. */
-  create?: boolean;
-  /** Can existing features/attributes be modified. */
-  update?: boolean;
-  /** Can features be deleted from the layer. */
-  delete?: boolean;
-  /** Can the layer data/symbology be exported/downloaded. */
-  export?: boolean;
+export interface LayerCapabilities extends Partial<LayerCapabilityFlags> {
+  /**
+   * Optional name of a server-stored saved view definition.
+   * Only applies to server-backed per-request layers (such as PostGIS tables
+   * served through the sidecar). The actual predicate is stored and enforced
+   * server-side; editing client-side metadata cannot widen access.
+   */
+  view?: string;
+}
+
+/**
+ * Non-authoritative display metadata returned by the server describing the
+ * saved view definition applied to a server-backed layer (issue #1675).
+ */
+export interface SavedViewMetadata {
+  /** Server-configured name of the saved view. */
+  name: string;
+  /** Human-readable display label for the saved view. */
+  label?: string;
+  /** Optional description provided by the server administrator. */
+  description?: string;
+  /** Human-readable summary of the server-enforced filter predicate. */
+  filterSummary: string;
+  /** Whether an attribute WHERE predicate is enforced by the view. */
+  hasAttributeFilter?: boolean;
+  /** Whether a spatial predicate (bbox or clip polygon) is enforced by the view. */
+  hasSpatialFilter?: boolean;
+  /** Whether the view restricts rows to features created by the authenticated caller. */
+  ownFeaturesOnly?: boolean;
+  /** Whether the current caller holds a role exempt from own-features-only filtering. */
+  ownFeaturesExempt?: boolean;
+  /** Creator column matched against the authenticated caller when ownFeaturesOnly is true. */
+  creatorColumn?: string;
+  /** Optional field allowlist enforced by the server view. */
+  fields?: string[];
+  /** Optional capability restrictions enforced by the server view. */
+  capabilities?: Partial<LayerCapabilityFlags>;
+  /** Always true: reminds UI surfaces that enforcement lives on the server. */
+  enforcedServerSide: true;
 }
 
 /**
@@ -1297,13 +1412,33 @@ export interface GeoLibreLayer {
    * zero-copy Web Worker vector tiling, and compact in-memory storage.
    */
   geoarrow?: GeoArrowBatch;
+  /**
+   * Out-of-store handle referencing an immutable {@link GeoArrowBatch} held in
+   * the runtime vector dataset registry, keeping bulk typed arrays out of
+   * Zustand and undo/redo snapshots. Runtime-only; omitted from project files.
+   */
+  datasetId?: string;
+  /**
+   * Declarative reactive derivation specification (vector tool, parameterized
+   * DuckDB SQL query, or Model Builder graph). When present with `autoUpdate`
+   * enabled, changes to upstream layers or bound project `appParameters`
+   * automatically recompute this layer's features in topological order.
+   */
+  derivation?: LayerDerivation;
   /** A SQL Server write needs a successful table reread before it may be submitted again. */
   mssqlWritebackPending?: boolean;
   /**
-   * Explicit capability set for the layer (query, create, update, delete, export).
+   * Explicit capability set for the layer (query, create, update, delete, export)
+   * and optional server-stored saved view reference (`capabilities.view`).
    * Unset capabilities default to the inferred behavior for the layer's source kind.
    */
   capabilities?: LayerCapabilities;
+  /**
+   * Server-provided summary of the active saved view definition for honest UI
+   * display (issue #1675). Only applies to server-backed per-request layers;
+   * modifying this client-side copy never widens server enforcement.
+   */
+  savedView?: SavedViewMetadata;
   /**
    * Automatic editor tracking configuration for feature creation/updates.
    */
@@ -1376,6 +1511,13 @@ export interface GeoLibreLayer {
    * a host page's filter and a user's filter narrow the layer together.
    */
   quickFilters?: LayerQuickFilter[];
+  /**
+   * Floor picker link (issue #3341). Persisted control state: the picker
+   * compiles it into the layer's filter alongside {@link filterExpression} and
+   * {@link quickFilters}, so it narrows the layer together with the Time Slider
+   * window and every other filter.
+   */
+  levelFilter?: LayerLevelFilter;
   sourcePath?: string;
   /**
    * Id of the {@link LayerGroup} this layer belongs to, or `undefined` when the
@@ -1423,7 +1565,11 @@ export interface AddTileLayerOptions {
   minzoom?: number;
   /** Maximum zoom at which tiles are requested. */
   maxzoom?: number;
-  /** Tile y-axis scheme; `"tms"` flips the y origin. Defaults to `"xyz"`. */
+  /**
+   * Tile y-axis scheme. `"tms"` flips the row. A `{-y}` token is a separate
+   * flip and does not set this field; the two flips cancel when a tile is
+   * requested. Defaults to `"xyz"`.
+   */
   scheme?: "xyz" | "tms";
   /** Initial visibility (default true). */
   visible?: boolean;
@@ -1479,6 +1625,39 @@ export const SQL_QUERY_SOURCE_KIND = "sql-query";
  * readout, and the spectral profile) share one value.
  */
 export const NETCDF_IMAGE_SOURCE_KIND = "netcdf-image";
+
+/**
+ * Metadata `sourceKind` marking an ArcGIS ImageServer drawn as a `raster` layer.
+ *
+ * Defined here so the plugin that adds these layers and `@geolibre/map` (whose
+ * Identify reads their pixel values through the service's `/identify`) share
+ * one value.
+ */
+export const ARCGIS_IMAGE_SERVICE_SOURCE_KIND = "arcgis-image-service";
+
+/**
+ * Metadata `sourceKind` marking a Microsoft Planetary Computer raster layer
+ * (one STAC item, or a mosaic of many) drawn by the Planetary Computer panel.
+ *
+ * Defined here so the plugin that adds these layers, the Layer Library's
+ * restore dispatch, and `@geolibre/map` (whose Identify reads their pixel
+ * values through the application's raster bridge) share one value.
+ */
+export const PLANETARY_COMPUTER_SOURCE_KIND = "planetary-computer-raster";
+
+/**
+ * Whether a layer is a Planetary Computer raster the panel's control draws.
+ *
+ * @param layer - The layer to test.
+ * @returns True for a control-drawn Planetary Computer item or mosaic layer.
+ */
+export function isPlanetaryComputerLayer(layer: GeoLibreLayer): boolean {
+  return (
+    layer.type === "raster" &&
+    layer.metadata.sourceKind === PLANETARY_COMPUTER_SOURCE_KIND &&
+    layer.metadata.externalNativeLayer === true
+  );
+}
 
 /**
  * Detect a DuckDB query layer rendered through the plugin's external deck.gl
@@ -1689,6 +1868,8 @@ export type MapProjection = "globe" | "mercator";
 export type MapScaleUnit = "metric" | "imperial" | "nautical";
 
 export interface MapPreferences {
+  /** Project-specific GeoEditor form fields and automatic popup preference. */
+  geoEditor?: GeoEditorSettings;
   restrictBounds: boolean;
   bounds: [number, number, number, number];
   minZoom: number;
@@ -1722,6 +1903,24 @@ export interface MapPreferences {
    * Ignored by 2D renderers; absent means the renderer's normal global source.
    */
   terrainIonAssetId?: number;
+  /**
+   * Vertical exaggeration of the 3D terrain, as set in Terrain settings.
+   * Absent means the renderer default (1).
+   */
+  terrainExaggeration?: number;
+  /**
+   * HTTP(S) URL of the Cloud Optimized GeoTIFF DEM the 3D terrain is drawn
+   * from. Absent means the renderer's built-in global terrain. A DEM opened
+   * from a local file has no URL to save, so it is not kept.
+   */
+  terrainSource?: string;
+  /**
+   * Whether a custom terrain DEM is surrounded by the global terrain, so it
+   * does not stand as a raised block with vertical walls (#3470). Absent means
+   * the default for the source: on for a DEM read from a URL, off for a local
+   * file, which should not send requests off the device unasked.
+   */
+  terrainFillOutside?: boolean;
   /** Mapbox-only style. New projects use Streets; absent follows the shared basemap. */
   mapboxStyleUrl?: string;
   /**
@@ -1777,6 +1976,18 @@ export interface MapPreferences {
    * fit regardless of this setting.
    */
   zoomToNewLayers: boolean;
+  /**
+   * Whether directional edge arrows point to selected or related features
+   * outside the current map viewport (#3456). Defaults to `false`.
+   */
+  offscreenFeatureArrows: boolean;
+  /**
+   * Optional attribute field name used to include unselected features in the
+   * same layer that share the selected feature's value when showing off-screen
+   * feature arrows (for example, an owner or group column). Absent or empty
+   * means only selected features are shown.
+   */
+  offscreenFeatureRelationField?: string;
 }
 
 export interface RuntimeEnvironmentVariable {
@@ -1874,36 +2085,8 @@ export interface ProjectPluginState {
   settings: Record<string, unknown>;
 }
 
-export const DEFAULT_PROJECT_PREFERENCES: ProjectPreferences = {
-  map: {
-    restrictBounds: false,
-    bounds: [-180, -85, 180, 85],
-    minZoom: 0,
-    maxZoom: 24,
-    maxPitch: 85,
-    renderWorldCopies: true,
-    projection: "globe",
-    ellipsoidId: "earth",
-    scaleUnit: "metric",
-    // Off by default: turning it on can send pointer coordinates to a public
-    // elevation service, which should be an explicit choice.
-    showPointerElevation: false,
-    terrainEnabled: false,
-    coordinateFormat: "dd",
-    zoomToNewLayers: true,
-    mapboxStyleUrl: "mapbox://styles/mapbox/standard",
-    arcgisBasemap: "arcgis/streets",
-    // With an Ion token this is the globe's photographic default. The
-    // availability gate transparently falls back to the project basemap when
-    // no token is configured.
-    cesiumBasemap: "bing-aerial",
-  },
-  environmentVariables: [],
-  geocoding: {
-    providerId: "nominatim",
-    apiKeys: {},
-  },
-};
+export const DEFAULT_PROJECT_PREFERENCES: ProjectPreferences =
+  projectConstants.DEFAULT_PROJECT_PREFERENCES as unknown as ProjectPreferences;
 
 /**
  * A single user override for one legend item, keyed in {@link LegendConfig.overrides}
@@ -2098,21 +2281,7 @@ export interface StoryMap {
   chapters: StoryChapter[];
 }
 
-export const DEFAULT_STORY_MAP: StoryMap = {
-  title: "",
-  subtitle: "",
-  byline: "",
-  footer: "",
-  theme: "dark",
-  showMarkers: false,
-  markerColor: "#3fb1ce",
-  inset: false,
-  insetPosition: "bottom-left",
-  hideChapterNav: false,
-  startSlide: "none",
-  endSlide: "none",
-  chapters: [],
-};
+export const DEFAULT_STORY_MAP: StoryMap = projectConstants.DEFAULT_STORY_MAP as StoryMap;
 
 /**
  * One step in a {@link ProcessingModel}: a processing tool invoked with a fixed
@@ -2140,7 +2309,7 @@ export interface ProcessingModelStep {
  * raster nodes exchange GeoTIFF bytes. A port declaring `"any"` accepts either
  * and is resolved to a concrete kind at run time by whatever is wired into it.
  */
-export type ModelPortKind = "vector" | "raster" | "any";
+export type ModelPortKind = "vector" | "raster" | "raster-collection" | "boolean" | "any";
 
 /** One connection point on a {@link ModelGraphNode}. */
 export interface ModelGraphPort {
@@ -2158,9 +2327,19 @@ export interface ModelGraphPort {
 
 /**
  * What a node does. `input` sources an existing project layer, `tool` runs a
- * processing algorithm, and `output` names a result to add back to the map.
+ * processing algorithm, `output` names a result to add back to the map,
+ * `iterate-features` and `iterate-rasters` execute loops, `collect-results` gathers
+ * iteration outputs, and `conditional-switch` / `conditional-merge` route execution.
  */
-export type ModelGraphNodeKind = "input" | "tool" | "output";
+export type ModelGraphNodeKind =
+  | "input"
+  | "tool"
+  | "output"
+  | "iterate-features"
+  | "iterate-rasters"
+  | "collect-results"
+  | "conditional-switch"
+  | "conditional-merge";
 
 /** One node on the Model Builder canvas. */
 export interface ModelGraphNode {
@@ -2179,10 +2358,12 @@ export interface ModelGraphNode {
   toolId?: string;
   /** `tool` nodes: which registry resolves {@link toolId}. */
   provider?: ModelToolProvider;
-  /** `tool` nodes: parameter values for everything not supplied by an edge. */
+  /** `tool` / control nodes: parameter values for configuration. */
   parameters?: Record<string, unknown>;
   /** `output` nodes: the layer name given to the result added to the map. */
   name?: string;
+  /** Optional nested body graph for iterator nodes. */
+  body?: ProcessingModelGraph;
 }
 
 /**
@@ -2556,6 +2737,8 @@ export interface GeoLibreProject {
   obia?: Record<string, unknown>;
   /** Saved Dashboard panel chart widgets (issue #401). */
   widgets?: DashboardWidget[];
+  /** Project-level reactive controls (sliders, dropdowns, toggles, date ranges, AOI) for parameterized apps. */
+  appParameters?: AppParameter[];
   /**
    * Saved map views (the Bookmarks panel), in panel order. Omitted when there
    * are none. Before #2869 these lived only in the browser's localStorage.
@@ -2620,9 +2803,23 @@ export interface ProjectInteraction {
   identify?: string | string[] | null;
   /**
    * Map control or toolbar panel name (`"search"`, `"bookmark"`, `"globe"`,
-   * ...) to whether it starts shown. Unknown names are ignored on open.
+   * ...) to whether it starts shown, or to a {@link ProjectControlSetting}
+   * that also carries the control's options. Unknown names are ignored on open.
    */
-  controls?: Record<string, boolean>;
+  controls?: Record<string, boolean | ProjectControlSetting>;
+}
+
+/**
+ * A control's startup state with options, for example
+ * `{ "visible": true, "collapsed": true, "distanceUnit": "feet" }` for the
+ * Measure panel (issue #3241). Measure takes `collapsed`, `distanceUnit` and
+ * `areaUnit`; Minimap takes `collapsed`, `zoomOffset`, `width` and `height`.
+ */
+export interface ProjectControlSetting {
+  /** Whether the control starts shown. */
+  visible: boolean;
+  /** Control-specific options; the app validates them when it applies them. */
+  [option: string]: string | number | boolean;
 }
 
 export type CommentAnchor =

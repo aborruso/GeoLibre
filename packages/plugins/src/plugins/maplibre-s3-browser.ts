@@ -1,3 +1,6 @@
+import { S3_BROWSER_PLUGIN_ID } from "../plugin-ids";
+export { S3_BROWSER_PLUGIN_ID } from "../plugin-ids";
+import { defineBuiltInPlugin } from "../builtin-plugin-metadata";
 /**
  * S3 Browser (Plugins > Web Services).
  *
@@ -17,7 +20,8 @@
 import { explainS3ReadError, getS3UrlSigner, s3ObjectHttpsUrl, useAppStore } from "@geolibre/core";
 import { pluginDisplayTitle } from "../plugin-i18n";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
-import { addLidarLayerFromUrl, addPMTilesLayerFromUrl } from "./maplibre-components";
+import { addLidarLayerFromUrl } from "./components/lidar";
+import { addPMTilesLayerFromUrl } from "./components/pmtiles";
 import { addRasterToMap } from "./maplibre-raster";
 import { addVectorLayerFromUrl } from "./maplibre-vector";
 import { formatBytes, isAddable, isTooLargeToOpen, usesDuckDB } from "./remote-file-formats";
@@ -32,8 +36,6 @@ import {
   type S3BrowserObject,
   type S3TextFetch,
 } from "./s3-browser-api";
-
-export const S3_BROWSER_PLUGIN_ID = "geolibre-s3-browser";
 
 const LAST_LOCATION_KEY = "geolibre:s3-browser:location";
 
@@ -76,7 +78,7 @@ export interface S3BrowserLabels {
 export const DEFAULT_S3_BROWSER_LABELS: S3BrowserLabels = {
   hint: "Browse an S3 bucket, add GeoTIFF/COG, GeoParquet, GeoJSON, FlatGeobuf, GeoPackage, CSV, PMTiles, or COPC/LAZ point cloud files to the map, or open a .geolibre or .geolibre.json project. Enter s3://bucket/prefix/.",
   noConnections:
-    "No S3 connections are configured, so only public buckets can be read. Add credentials in Settings > Cloud Storage.",
+    "No S3 connections are configured, so only public buckets can be read. Add credentials in Settings > Cloud storage.",
   connection: "Connection",
   listBuckets: "List buckets",
   locationPlaceholder: "s3://bucket/prefix/",
@@ -764,6 +766,9 @@ function createS3BrowserPlugin(): GeoLibrePlugin {
   };
 }
 
-export const maplibreS3BrowserPlugin: GeoLibrePlugin = createS3BrowserPlugin();
+export const maplibreS3BrowserPlugin: GeoLibrePlugin = defineBuiltInPlugin(
+  "geolibre-s3-browser",
+  createS3BrowserPlugin(),
+);
 
 export default maplibreS3BrowserPlugin;

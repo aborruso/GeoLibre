@@ -25,6 +25,7 @@ import {
 import type { GeoLibreLayer } from "@geolibre/core";
 import { getDeploymentPolicy } from "./deployment-env";
 import { EMBED_API_SOURCE, EMBED_API_VERSION, type AddLayerSpec } from "@geolibre/embed";
+import { isFileHandlerDataType } from "@geolibre/plugins/file-handler-registry";
 
 export { EMBED_API_SOURCE, EMBED_API_VERSION };
 /** Versions understood by the app. V1 remains accepted for existing hosts. */
@@ -163,10 +164,17 @@ export type EmbedCommand =
   | { type: "setRenderer"; renderer: "maplibre" | "cesium" | "mapbox" | "arcgis" }
   | { type: "getViewport" }
   | { type: "addLayer"; spec: AddLayerSpec }
-  | { type: "addData"; url: string; styleUrl: string | null; fit: boolean }
+  | {
+      type: "addData";
+      url: string;
+      styleUrl: string | null;
+      dataType: string | null;
+      fit: boolean;
+    }
   | { type: "exportImage" }
   | { type: "getLayerFeatures"; layerId: string }
-  | { type: "getDrawnFeatures" };
+  | { type: "getDrawnFeatures" }
+  | { type: "ping" };
 
 /** A parsed inbound message: the command plus the host's correlation id. */
 export interface EmbedRequest {
@@ -414,9 +422,37 @@ function checkFilterExpression(
 const INLINE_FEATURE_LAYER_TYPES = ["geojson", "deckgl-viz"];
 
 /**
+ * Validate overlay corners (video/image): four [lng, lat] pairs matching
+ * `isCornerCoordinates` in `@geolibre/map`.
+ */
+function isCornerCoordinates(value: unknown): boolean {
+  if (
+    !Array.isArray(value) ||
+    value.length !== 4 ||
+    !value.every(
+      (corner) =>
+        Array.isArray(corner) &&
+        corner.length === 2 &&
+        Number.isFinite(corner[0]) &&
+        Number.isFinite(corner[1]) &&
+        corner[0] >= -360 &&
+        corner[0] <= 360 &&
+        corner[1] >= -90 &&
+        corner[1] <= 90,
+    )
+  ) {
+    return false;
+  }
+  const lngs = (value as [number, number][]).map((corner) => corner[0]);
+  const centre = (Math.min(...lngs) + Math.max(...lngs)) / 2;
+  return centre >= -180 && centre <= 180 && Math.max(...lngs) - Math.min(...lngs) <= 360;
+}
+
+/**
  * Whether an `addLayer` spec carries anything the map could actually render: a
  * re-fetchable source (`url`, `data`, `tiles[]`, `metadata.originalUrl` — the
- * same predicate the Layer Library uses), or, for an
+ * same predicate the Layer Library uses), a `video` layer with `source.urls`
+ * and valid corner `source.coordinates`, or, for an
  * {@link INLINE_FEATURE_LAYER_TYPES} type, inline features on the spec or as a
  * `data` object on the source.
  *
@@ -428,6 +464,16 @@ const INLINE_FEATURE_LAYER_TYPES = ["geojson", "deckgl-viz"];
  */
 function hasRenderableEmbedSource(spec: Record<string, unknown>): boolean {
   const source = isRecord(spec.source) ? spec.source : {};
+  // `syncVideoLayer` renders only when both `source.urls` and valid corner
+  // `source.coordinates` are present, so check video specs before the generic
+  // `hasRestorableLayerSource` fallback.
+  if (spec.type === "video") {
+    return (
+      Array.isArray(source.urls) &&
+      source.urls.some((url) => typeof url === "string" && url.trim() !== "") &&
+      isCornerCoordinates(source.coordinates)
+    );
+  }
   if (
     hasRestorableLayerSource({ source, metadata: isRecord(spec.metadata) ? spec.metadata : {} })
   ) {
@@ -460,7 +506,9 @@ const BLOCKED_SOURCE_URL_SCHEME = /^\s*(?:javascript|vbscript|data|file|blob):/i
  * check should not depend on which sink reads the field later.
  */
 function normalizedUrl(value: string): string {
-  return value.replace(/[\t\n\r]/g, "");
+  // Strip ASCII tab/CR/LF anywhere and leading C0 controls/spaces, matching
+  // WHATWG URL parsing before checking the scheme.
+  return value.replace(/[\t\n\r]/g, "").replace(/^[\u0000-\u0020]+/, "");
 }
 
 /**
@@ -478,6 +526,7 @@ function blockedSpecUrl(spec: Record<string, unknown>): string | null {
     source.data,
     metadata.originalUrl,
     ...(Array.isArray(source.tiles) ? source.tiles : []),
+    ...(Array.isArray(source.urls) ? source.urls : []),
   ];
   for (const candidate of candidates) {
     if (typeof candidate !== "string") continue;
@@ -636,11 +685,27 @@ export function parseEmbedRequest(
       if (payload.fit !== undefined && typeof payload.fit !== "boolean") {
         return fail("addData: fit must be a boolean");
       }
+      // A malformed hint is dropped with a warning, as the ?dataType= parameter does.
+      // An empty one means no hint, silently, as an empty ?dataType= does.
+      let dataType: string | null = null;
+      if (payload.dataType !== undefined && payload.dataType !== null) {
+        // Trimmed and lower-cased, like the ?dataType= parameter.
+        const hint =
+          typeof payload.dataType === "string" ? payload.dataType.trim().toLowerCase() : "";
+        if (isFileHandlerDataType(hint)) {
+          dataType = hint;
+        } else if (hint !== "" || typeof payload.dataType !== "string") {
+          console.warn(
+            "[GeoLibre] addData: ignoring a malformed dataType; use lower-case letters, digits and hyphens.",
+          );
+        }
+      }
       return {
         command: {
           type: "addData",
           url: payload.url,
           styleUrl: typeof payload.styleUrl === "string" ? payload.styleUrl : null,
+          dataType,
           fit: payload.fit ?? true,
         },
         requestId,
@@ -655,6 +720,8 @@ export function parseEmbedRequest(
       return { command: { type: "getLayerFeatures", layerId: payload.layerId }, requestId };
     case "getDrawnFeatures":
       return { command: { type: "getDrawnFeatures" }, requestId };
+    case "ping":
+      return { command: { type: "ping" }, requestId };
     default:
       return null;
   }
@@ -741,6 +808,19 @@ export function embedLayerSummaries(layers: GeoLibreLayer[]): EmbedLayerSummary[
 }
 
 /**
+ * Throw when a layer id is already in use.
+ *
+ * @param id - The id a new layer would take.
+ * @param layers - The store's current layers.
+ * @throws When a layer with that id exists.
+ */
+export function assertLayerIdAvailable(id: string, layers: readonly GeoLibreLayer[]): void {
+  if (layers.some((layer) => layer.id === id)) {
+    throw new Error(`A layer with id "${id}" already exists`);
+  }
+}
+
+/**
  * Build the store layer an `addLayer` spec describes.
  *
  * The spec was already validated by {@link parseEmbedRequest}; the checks
@@ -753,9 +833,7 @@ export function embedLayerSummaries(layers: GeoLibreLayer[]): EmbedLayerSummary[
  * @throws When the id is taken or the type is not a known layer type.
  */
 export function buildEmbedLayer(spec: AddLayerSpec, layers: GeoLibreLayer[]): GeoLibreLayer {
-  if (layers.some((layer) => layer.id === spec.id)) {
-    throw new Error(`A layer with id "${spec.id}" already exists`);
-  }
+  assertLayerIdAvailable(spec.id, layers);
   if (!(LAYER_TYPES as readonly string[]).includes(spec.type)) {
     throw new Error(`Unsupported layer type "${spec.type}"`);
   }

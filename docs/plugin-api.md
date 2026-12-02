@@ -197,6 +197,10 @@ export interface GeoLibreAppAPI {
     layerId: string,
     headers: Record<string, string> | null
   ) => boolean;
+  setUrlRequestHeaders?: (
+    urlPrefix: string,
+    headers: Record<string, string> | null
+  ) => void;
   addWmsLayer?: (name: string, options: GeoLibreWmsLayerOptions) => string;
   addWfsLayer?: (name: string, options: GeoLibreWfsLayerOptions) => Promise<string>;
   // Native client-side COG (reads the GeoTIFF directly; band/rescale/colormap/
@@ -213,6 +217,12 @@ export interface GeoLibreAppAPI {
     name: string,
     url: string,
     options: GeoLibreZarrLayerOptions
+  ) => Promise<string>;
+  // LAS/LAZ/COPC/EPT through the host's own LiDAR layer. Resolves with the new
+  // layer's id (see "Point cloud layers" below).
+  addPointCloudLayer?: (
+    source: string | File | ArrayBuffer | Uint8Array,
+    options?: GeoLibrePointCloudLayerOptions
   ) => Promise<string>;
   setZarrLayerSelector?: (
     layerId: string,
@@ -250,9 +260,37 @@ export interface GeoLibreAppAPI {
   getActiveBasemap: () => string;
   onBasemapChange: (callback: (styleUrl: string) => void) => () => void;
   fetchArrayBuffer?: (url: string) => Promise<ArrayBuffer>;
+  // Presign private S3 objects through a configured connection (see "Reading S3 objects").
+  resolveReadableUrl?: (url: string, signal?: AbortSignal) => Promise<string>;
+  // Save plugin output through the host's browser or native file dialog.
+  exportTextFile?: (
+    filename: string,
+    content: string,
+    options?: GeoLibreFileDialogOptions
+  ) => void;
+  // Save binary plugin output (`Blob` or `Uint8Array`) through the host's
+  // native or browser file dialog. Resolves to the saved path/name, or null
+  // when the user cancels on desktop or in browsers with the File System Access
+  // picker (`showSaveFilePicker`); browsers using the download fallback cannot
+  // detect cancellation and resolve to the file name unless `promptName` is
+  // cancelled first.
+  saveBinaryFile?: (
+    filename: string,
+    data: Blob | Uint8Array,
+    options?: GeoLibreFileDialogOptions
+  ) => Promise<string | null>;
+  // Convert WGS84 GeoJSON to GeoParquet with the host's established writer.
+  // The filename is a base name without an extension.
+  exportGeoParquetFile?: (
+    filename: string,
+    data: FeatureCollection
+  ) => Promise<string | null>;
   // Desktop only: fetch through the native client (see "Signing in with a session cookie").
   nativeFetch?: typeof globalThis.fetch;
   fitBounds?: (bounds: [number, number, number, number]) => void;
+  // Frame a store layer, as the Layers panel's zoom-to does; false when its
+  // extent is unknown. On the globe a layer still loading is framed once loaded.
+  fitLayer?: (layerId: string) => boolean;
   // The extent the primary map currently shows, [west, south, east, north] in
   // degrees, on either renderer. The engine-neutral replacement for
   // getMap()?.getBounds() — see "Reading the viewport" below.
@@ -305,6 +343,7 @@ export interface GeoLibreAppAPI {
   // The host's existing menu panels. See "Built-in control panels" below.
   openControlPanel?: {
     (id: "minimap", options: GeoLibreMinimapOptions): void;
+    (id: "measure", options: GeoLibreMeasureOptions): void;
     (id: GeoLibreControlPanelId): void;
   };
   closeControlPanel?: (id: GeoLibreControlPanelId) => void;
@@ -325,6 +364,8 @@ export interface GeoLibreAppAPI {
   ) => boolean;
   getDeckGL?: () => Promise<GeoLibreDeckGL>;
   getProj4?: () => Promise<typeof Proj4>;
+  // The host's own maplibre-gl-lidar module (see "Point cloud layers" below).
+  getMaplibreGlLidar?: () => Promise<typeof import("maplibre-gl-lidar")>;
   // Right-sidebar panels (see "Right sidebar panels" below).
   registerRightPanel?: (panel: GeoLibreRightPanelRegistration) => () => void;
   unregisterRightPanel?: (id: string) => void;
@@ -361,6 +402,9 @@ export interface GeoLibreAppAPI {
     contribution: GeoLibreMenuContribution
   ) => () => void;
   unregisterMenuContribution?: (id: string) => void;
+  // Files dropped on the map (see "Receiving dropped files" below).
+  registerFileHandler?: (handler: GeoLibreFileHandler) => () => void;
+  unregisterFileHandler?: (id: string) => void;
   // Floating panels (see "Floating panels" below).
   registerFloatingPanel?: (
     panel: GeoLibreFloatingPanelRegistration
@@ -402,6 +446,28 @@ export type GeoLibreToolbarMenuItem =
       items: GeoLibreToolbarMenuItem[];
     }
   | { type: "separator"; id?: string };
+
+export interface GeoLibreDroppedFileInfo {
+  name: string;
+  path?: string; // relative path, only for a file inside a dropped folder
+  size: number;
+  entries?: string[]; // paths inside the archive, only for a readable .zip
+}
+
+export interface GeoLibreDroppedFile extends GeoLibreDroppedFileInfo {
+  arrayBuffer: () => Promise<ArrayBuffer>;
+  text: () => Promise<string>;
+}
+
+export interface GeoLibreFileHandler {
+  id: string;
+  name: string; // shown in the drop status message
+  extensions: string[]; // cheap pre-filter, e.g. [".zip", ".xml"]
+  claim: (
+    files: GeoLibreDroppedFileInfo[]
+  ) => GeoLibreDroppedFileInfo[] | Promise<GeoLibreDroppedFileInfo[]>;
+  open: (files: GeoLibreDroppedFile[]) => void | Promise<void>;
+}
 
 export interface GeoLibreMenuContribution {
   id: string;
@@ -486,15 +552,20 @@ Built-in plugins ship with GeoLibre itself. Most plugins do **not** need to be
 built in — see [External plugins](#external-plugins) to ship one without forking
 GeoLibre. To add one to this repository:
 
-1. Create a plugin file in `packages/plugins/src/plugins/`.
+1. Add its metadata to `packages/plugins/src/builtin-plugin-metadata.ts` with
+   an id, name, version, menu category, supported engines, and declared hooks.
+   Include a default control position if the plugin exposes position hooks.
+   This catalog is available before implementations are loaded.
+
+2. Create a plugin file in `packages/plugins/src/plugins/`. Reuse the catalog
+   metadata so the implementation and lazy registration share one definition.
 
    ```typescript
    import type { GeoLibreAppAPI, GeoLibrePlugin } from "../types";
+   import { builtInPluginProperties } from "../builtin-plugin-metadata";
 
    export const myPlugin: GeoLibrePlugin = {
-     id: "my-plugin",
-     name: "My Plugin",
-     version: "0.1.0",
+     ...builtInPluginProperties("my-plugin"),
      activate: (app: GeoLibreAppAPI) => {
        app.setBasemap("https://example.com/style.json");
      },
@@ -510,26 +581,24 @@ GeoLibre. To add one to this repository:
    keeping what they last selected. Plugins that add controls, listeners, or
    layers must undo them in `deactivate()`.
 
-2. Export it from `packages/plugins/src/index.ts`.
+3. Export it from `packages/plugins/src/index.ts` for SDK consumers.
 
    ```typescript
    export { myPlugin } from "./plugins/my-plugin";
    ```
 
-3. Register it in `apps/geolibre-desktop/src/hooks/usePlugins.ts` by adding it
-   to the `BUILT_IN_PLUGINS` array, which is passed to `manager.registerAll`.
+4. Add a dynamic import to the module registry in
+   `packages/plugins/src/builtin-plugins.ts`, following its existing entries.
+   Add the plugin's export to both the load and peek selector tables. Plugins
+   exported from the same implementation file share one module loader.
+   `BUILT_IN_PLUGINS` derives registration descriptors from the catalog;
+   `usePlugins.ts` registers them through `manager.registerLazy`.
 
-   ```typescript
-   import { myPlugin } from "@geolibre/plugins";
-
-   const BUILT_IN_PLUGINS: GeoLibrePlugin[] = [
-     maplibreLayerControlPlugin,
-     maplibreGeoEditorPlugin,
-     // ...
-     myPlugin,
-   ];
-   manager.registerAll(BUILT_IN_PLUGINS);
-   ```
+5. Run `npm run plugins:docs` and the built-in contract tests. The contract
+   suite imports each implementation and checks its metadata, actual hooks,
+   and initial control position against the catalog. Host helpers that need
+   runtime state prepare the plugin through `manager.runPluginHelper` before
+   creating controls. Use specific package entrypoints for host imports.
 
 For a MapLibre control plugin, add the package dependency, then call
 `app.addMapControl(control, "top-left")` in `activate()` and
@@ -870,6 +939,8 @@ if (subBasins) app.removeLayerGroup?.(subBasins);
 
 `moveLayerGroupToGroup` is the group-of-groups counterpart of `moveLayersToGroup`: the same reparenting the Layers panel's own "Move to group" menu performs. It is a no-op when either id is unknown, when the group is already in that parent, and when the move would make a group its own ancestor — the host refuses the cycle rather than corrupting the tree, so a plugin does not have to walk the parent chain itself.
 
+A call to `addLayerGroup` that names its layers reuses a folder of the same name that holds nothing but some of those layers (or nothing at all) instead of creating a second one. That is what happens when a saved project is reopened: the folder comes back with the plugin's layers in it, and the plugin, reactivated, asks for it again. A namesake that holds anything else, another layer or a subgroup, is a different folder and is left alone, and a call without layers always creates a new group. An empty folder of that name, even one the user made, is reused.
+
 `addLayerGroup` is the only source of group ids for folders a plugin creates. To address a folder it did not create — one the user made, or one another plugin made — read the tree first:
 
 ```typescript
@@ -895,7 +966,7 @@ app.setLayerVisibility?.(rasterLayerId, false);
 
 ## Layer styles
 
-`importLayerStyle` applies a style written in another format to a layer, like the Layers panel's "Import style": an OGC SLD, a QGIS QML or a Mapbox GL style JSON, detected from the content. The style is merged over the layer's current one, so fields it does not describe keep their values, and it is saved with the project. Like the Layers panel, it styles only GeoJSON and vector-tile layers; it accepts any such layer id, not only the plugin's own, and throws for an unknown one.
+`importLayerStyle` applies a style written in another format to a layer, like the Layers panel's "Import style": an OGC SLD, a QGIS QML, an ArcGIS Pro layer file (`.lyrx`) or a Mapbox GL style JSON, detected from the content. The style is merged over the layer's current one, so fields it does not describe keep their values, and it is saved with the project. A `.lyrx` symbol is the exception: it is a whole symbol, so it also switches off the layer's dash, blur, line decorations, fill pattern, inverted fill, icon marker, heat map or cluster renderer and proportional sizing, and resets outline transparency, widths and circle radius to GeoLibre's defaults where the file does not set them. Like the Layers panel, it styles only GeoJSON and vector-tile layers; it accepts any such layer id, not only the plugin's own, and throws for an unknown one.
 
 A plugin that adds features from a web service can dress them as the service does. A GeoServer, for example, returns a layer's SLD for WMS `GetStyles`:
 
@@ -924,7 +995,7 @@ export interface GeoLibreTileLayerOptions {
   bounds?: [number, number, number, number]; // [west, south, east, north] in WGS84
   minzoom?: number;
   maxzoom?: number;
-  scheme?: "xyz" | "tms"; // default "xyz"
+  scheme?: "xyz" | "tms"; // default "xyz". "tms" flips {y}; {-y} is a separate flip, and the two cancel
   visible?: boolean; // default true
   opacity?: number; // default 1
   beforeLayerId?: string; // insert beneath this layer
@@ -1045,6 +1116,8 @@ const layerId = await app.addWfsLayer?.("Roads", {
 
 `addWmsLayer` requests Web Mercator tiles unless `crs` names another CRS, for a server whose capabilities do not list EPSG:3857. Pick one the layer lists, preferably geographic (`EPSG:4326`, `EPSG:4258`, `EPSG:6706`, or `CRS:84` with `version: "1.3.0"`), otherwise a projected `EPSG:<code>` such as `EPSG:25832`. Only the desktop app redraws those tiles into Web Mercator: the web build still sends the Web Mercator BBOX, so such a layer stays blank there. The exception is a map drawn in that CRS (`app.getMapCrs()?.code`, see [Reading the map CRS](#reading-the-map-crs)): the host then asks every WMS layer for its tiles in the map's CRS, so a layer the server lists in it lines up on both builds. An unsupported value, or `CRS:84` with WMS 1.1.1, throws.
 
+`scheme` defaults to `"xyz"`. `"tms"` flips the `{y}` row. A `{-y}` placeholder is a second flip and does not select TMS, on a bare template or in TileJSON. A document that sets `"scheme": "tms"` and also writes `{-y}` requests the ordinary XYZ row, because the two flips cancel. The stored template and scheme stay as written. One template, and every URL in one TileJSON `tiles` list, uses `{y}` or `{-y}`, not both.
+
 `addTileLayer`/`addWmtsLayer`/`addWmsLayer` expect **pre-rendered tiles** (e.g. a COG already served through a tiler such as titiler as an XYZ endpoint). `addCogLayer` is different: it loads the **GeoTIFF itself** and renders it client-side, exposing band selection, rescale, colormap, and nodata in the raster panel. It is async (it fetches the file's header), so it returns a `Promise<string>` and rejects if the COG cannot be read.
 
 The helpers are typed optional for forward-compatibility with host variants, so call them with optional chaining (`app.addTileLayer?.(...)`).
@@ -1096,6 +1169,61 @@ app.setLayerRequestHeaders?.(layerId, { Authorization: `Bearer ${newAccessToken}
 - **MapLibre only.** The Mapbox, ArcGIS and Cesium renderers request tiles without them, and so does the desktop app's native WMS route, which fetches WMS tiles outside MapLibre.
 - **CORS.** A header turns a tile request into one the browser preflights, so the service must allow the app's origin and the header (for example `Access-Control-Allow-Headers: Authorization`).
 - `setLayerRequestHeaders` returns false when there is no such layer or it has no tile URL. It throws on a header name that isn't a valid token or that the browser sets itself (`Cookie`, `Host`, `Origin`, `Sec-*`, `Proxy-*` and the rest of the Fetch standard's forbidden names), a name given twice in different cases, a value with a line break or a character above U+00FF, or an unscoped tile URL.
+
+#### A source the plugin draws itself
+
+A plugin that adds its own source with `getMap().addSource` and doesn't mirror it into the layer store (a transient preview, say, that shouldn't be saved with the project) has no layer for `setLayerRequestHeaders` to name. `setUrlRequestHeaders` attaches the headers to the URL instead:
+
+```typescript
+const map = app.getMap?.();
+app.setUrlRequestHeaders?.("https://tiles.example.org/preview/", {
+  Authorization: `Bearer ${accessToken}`,
+});
+map?.addSource("preview", {
+  type: "raster",
+  tiles: ["https://tiles.example.org/preview/{z}/{x}/{y}.png"],
+});
+
+// In deactivate(): stop sending them.
+app.setUrlRequestHeaders?.("https://tiles.example.org/preview/", null);
+```
+
+- Every tile and TileJSON request whose URL starts with the prefix carries the headers, whichever source asks, so set them before adding the source. The prefix follows a layer's rule (a fixed host and the start of a path; a template is cut at its first `{`), and an unscoped one throws.
+- They belong to the plugin, not to a layer or the project: held in memory, never saved, and sent until the plugin clears them with `null`, so clear them in `deactivate`. Calling it again for the same prefix replaces them, which is how a refreshed token is put in.
+- Where a layer's own headers also match, the longer prefix wins, and on the same prefix the layer's do. The `MapLibre only` and `CORS` notes above apply here too.
+
+## Plugin assets
+
+A plugin can ship data files (a lookup table, a model, a sample dataset) inside
+its own bundle and read them back as raw bytes:
+
+```ts
+// readPluginAsset?: (pluginId: string, relativePath: string) => Promise<Uint8Array | null>
+const bytes = await app.readPluginAsset?.("my-plugin", "data/classes.json");
+if (bytes) {
+  const classes = JSON.parse(new TextDecoder().decode(bytes));
+}
+```
+
+- For a plugin installed from the desktop filesystem (a zip archive or a
+  development directory), the host reads the file out of that bundle. For a
+  URL-installed plugin it fetches the file relative to the plugin's own
+  base URL.
+- It resolves `null` when the plugin is unknown or built-in, `relativePath` is
+  absolute or escapes the plugin's bundle, the file does not exist or is larger
+  than 50 MB, a URL read takes longer than 30 seconds, or the build cannot read
+  bundles: the Mac App Store build always, and the web build for plugins
+  installed from a zip (those keep only their entry and style sources).
+- Pass your own plugin's id. All plugins share one JS context, so the host
+  cannot verify the caller; this is a convention, not a security boundary.
+- For a URL-installed plugin, `app.resolvePluginAssetUrl?.(pluginId, relativePath)`
+  returns the URL `readPluginAsset` fetches, for code that needs a URL rather
+  than bytes (a worker, a WebAssembly module). `relativePath` is a file path,
+  not a URL: pass the raw file name and the host percent-encodes each segment,
+  so `#`, `?`, `%` and spaces name the same file in both APIs. Do not
+  pre-encode: `"data/my%20file.json"` names a file literally called
+  `my%20file.json`, not `my file.json`. It returns
+  `null` for a plugin installed from the desktop filesystem.
 
 ## Zarr layers
 
@@ -1207,6 +1335,41 @@ Values come back **empty** rather than as an error for a geometry outside the st
 A `selector` passed here only scopes the read: the layer keeps rendering the slice it was on, so an Identify readout for another time does not disturb the map. Use `setZarrLayerSelector` when you do want the display to move.
 
 The panel can also open a store from a folder on disk, via a **Browse folder** button next to the Zarr URL. It appears in the desktop app and in browsers with the File System Access API (Chromium), since reading a folder needs a filesystem API the plugin cannot supply; elsewhere the panel is unchanged. A local cube binds to the Time Slider like a remote one — its CF `units` are read out of the folder, because its recorded URL is an identifier rather than an address.
+
+## Point cloud layers
+
+`addPointCloudLayer` adds a point cloud as a GeoLibre LiDAR layer, the same way **Add Data → LiDAR**, the `?data=` deep link and dropping a file on the map do. The host's LiDAR control renders it, it is listed in the Layers panel, and the user styles it in the LiDAR panel. The source is one of:
+
+- An HTTP(S) or `s3://` URL of a LAS/LAZ file, a **COPC** file (streamed by octree node for the current view), or an EPT `ept.json`. A URL layer is saved with the project and re-streamed when the project is reopened.
+- A `File`, `ArrayBuffer` or `Uint8Array`, loaded in memory. Pass `fileName` (a `File` uses its own name); its extension picks the loader, so a `.copc.laz` name streams the cloud by octree node.
+
+```typescript
+export interface GeoLibrePointCloudLayerOptions {
+  name?: string; // Layers panel name (default: the URL's file name, or fileName)
+  fileName?: string; // loader file name for a File or bytes (.las, .laz, .copc.laz)
+  zoomTo?: boolean; // fly to the point cloud once it loads (default true)
+}
+
+const id = await app.addPointCloudLayer?.("https://example.com/survey.copc.laz", {
+  name: "Survey",
+  zoomTo: false,
+});
+// The id works with the other layer methods: setLayerVisibility, removeLayer, ...
+```
+
+It resolves with the new layer's id once the point cloud has loaded, and rejects when the source is invalid or cannot be read (for example, a server that does not allow this origin through CORS). The URL must serve byte ranges for COPC streaming.
+
+### Drawing point clouds yourself
+
+For points the LiDAR layer does not model, or a custom point renderer, call `app.getMaplibreGlLidar()` to get **GeoLibre's own** `maplibre-gl-lidar` module instead of bundling it. Its `PointCloudLoader` and `CopcStreamingLoader` decode LAS/LAZ/COPC with the LAZ WebAssembly the host already serves, and its `LidarControl`, `LidarLayerAdapter` and `DeckOverlay` render on the host's single deck.gl instance. A bundled copy fails twice over: it carries a second deck.gl/luma.gl, which throws (luma.gl: "already initialized"), and it has to serve its own WebAssembly, which a plugin installed from a desktop folder cannot do (`resolvePluginAssetUrl` returns `null` there). For plain deck.gl layers, `app.getDeckGL()` is enough.
+
+```typescript
+const lidar = await app.getMaplibreGlLidar?.();
+if (!lidar) throw new Error("This plugin requires a host with getMaplibreGlLidar support.");
+const loader = new lidar.PointCloudLoader();
+```
+
+Both members are typed optional for forward-compatibility; call them with optional chaining.
 
 ## Driving a layer's own time dimension from the Time Slider
 
@@ -1338,13 +1501,28 @@ app.closeControlPanel?.("minimap");
 app.openControlPanel?.("bookmark");
 ```
 
-Only `minimap` accepts options. `zoomOffset` is relative to the main map: a more
-negative value gives a wider overview. It defaults to `-4`; `width` and `height`
-default to `250` and `180` pixels and must be positive finite numbers. The zoom
-offset must also be finite. Calling `openControlPanel("minimap", options)` again
-updates the existing overview, retaining omitted options. The options survive
-basemap changes and reset when the Minimap is closed. Panel visibility and
-these options are session UI state and are not saved with the project.
+Only `minimap` and `measure` accept options. `zoomOffset` is relative to the
+main map: a more negative value gives a wider overview. It defaults to `-4`;
+`width` and `height` default to `250` and `180` pixels and must be positive
+finite numbers. The zoom offset must also be finite. Calling
+`openControlPanel("minimap", options)` again updates the existing overview,
+retaining omitted options. The options survive basemap changes and reset when
+the Minimap is closed.
+
+Both take `collapsed: true` to show only the control's on-map button. For
+Measure that also leaves the tool idle, so map clicks do not place points until
+the viewer opens it. Measure also takes `distanceUnit` (`meters`, `kilometers`,
+`miles`, `feet`, `yards`, `nautical-miles`; default `kilometers`) and `areaUnit`
+(`square-meters`, `square-kilometers`, `square-miles`, `hectares`, `acres`,
+`square-feet`; default `square-kilometers`). New units rebuild an open Measure
+control, which clears its measurements; they reset when it is closed.
+
+```ts
+app.openControlPanel?.("measure", { collapsed: true, distanceUnit: "feet", areaUnit: "acres" });
+```
+
+Panel visibility and these options are session UI state and are not saved with
+the project.
 
 ## Right sidebar panels
 
@@ -1473,6 +1651,77 @@ The host always nests the items under a submenu named after your plugin, placed 
 
 Items use the same shape as [toolbar menus](#toolbar-menus): actions, submenus and separators, with optional icons and label getters that follow the app language. Register in `activate` and call the returned function (or `app.unregisterMenuContribution?.(id)`) in `deactivate`; re-registering the same `id` replaces the contribution. Ids are global, like toolbar menu ids, so prefix them with your plugin id; the host warns when one plugin's id replaces another's, and `unregisterMenuContribution` only removes contributions your own plugin registered. The host also drops a plugin's contributions when it is deactivated or its activation fails, so a missed disposer cannot leave stale items behind. A `menu` the host does not recognize (for example, one added in a newer GeoLibre) logs a warning and is ignored rather than failing your activation. Like toolbar menus, contributions are hidden in the read-only viewer and when a deployment does not grant `plugins:install`.
 
+## Receiving dropped files
+
+A plugin that reads a format the core does not know can receive that format when a user drops it on the map, on web and desktop alike. Project files are still opened first; every other file is offered to the registered handlers before the built-in groups (rasters, point clouds, vector files and so on) see it:
+
+```typescript
+const unregister = app.registerFileHandler?.({
+  id: "my-plugin-taskdata",
+  name: "ISOXML TaskData",
+  extensions: [".zip", ".xml", ".bin"],
+  // Only claim what you recognize. A shapefile zip is not yours, so return [].
+  claim: (files) =>
+    files.filter(
+      (file) =>
+        file.entries?.some((entry) => /(^|\/)TASKDATA\.XML$/i.test(entry)) ||
+        /^TASKDATA\//i.test(file.path ?? ""),
+    ),
+  open: async (files) => {
+    for (const file of files) parseAndAddLayers(file.name, await file.arrayBuffer());
+  },
+});
+```
+
+- `extensions` is a cheap, case-insensitive pre-filter: only files that match are offered, so `claim` never runs for a file you could never take. It must list at least one extension.
+- `claim` gets every matching file in the drop, so it can take a multi-file set, and returns the files it takes. An empty list means "not mine". Each file has a `name` and `size`; a readable `.zip` also has `entries`, the paths inside the archive, read from its central directory without loading the archive. Decide by these, since `.zip` is shared with the core. A `claim` that throws counts as "not mine".
+- `open` gets the claimed files, which add `arrayBuffer()` and `text()`. The drop status then says "Opened by" and your `name`. If `open` rejects, the error is shown under your `name` and the files stay claimed.
+
+The host only lists a `.zip`'s central directory for `entries` and never inflates an entry. A handler that unpacks the archive in `open` is the one reading untrusted bytes, so it should:
+
+- reject entries with a `..` segment, a backslash separator or an absolute path (`/etc/x`, `C:\x`), so nothing lands outside the folder you meant. Your unzip library may also decode a name differently from `entries`, so check the names it returns, not only the listed ones;
+- check the entry count and the declared sizes, per entry and in total, before inflating anything;
+- inflate with a bounded read (stop at the size you allow), because a declared size can lie.
+
+Handlers run in registration order, and a file one handler claims is not offered to the next. Everything nobody claims loads as it would without any handlers, so a shapefile zip still loads as a shapefile.
+
+Files inside a dropped folder also have a `path` relative to the drop, such as `TASKDATA/TLG00001.BIN`. The path starts with the dropped folder's own name and always uses `/`, on every platform. Hidden entries and `__MACOSX` are skipped, and very deep or very large folders are cut off, so do not rely on seeing every file of a huge tree. When a handler claims any file of a folder, the whole folder counts as handled and its other files are not loaded. When no handler claims any, the folder goes to the built-in groups as usual.
+
+Register in `activate` and call the returned function (or `app.unregisterFileHandler?.(id)`) in `deactivate`; re-registering the same `id` replaces the handler. Ids are global, so prefix them with your plugin id; `unregisterFileHandler` only removes handlers your own plugin registered. The host also drops a plugin's handlers when it is deactivated or its activation fails. Drops are still blocked before any handler runs in the read-only viewer and when a deployment does not grant `data:add`.
+
+### Files loaded by URL
+
+The same handlers also receive a file GeoLibre downloads for `?data=` or the embed `addData` command. After the download, and before the built-in loaders classify it, the file is offered to the handlers exactly as a dropped file is: the `extensions` filter, then `claim`, then `open`, with the same error handling. The file name is the `Content-Disposition` filename when the response has one, otherwise the last segment of the URL path, so a URL that ends in `.zip` reaches a handler whose `extensions` include `.zip`, and `claim` sees the archive's `entries`. A download GeoLibre recognizes as a zip (by extension, content type, filename or the zip signature) is offered as a `.zip` even when its URL has no extension, such as a signed link that returns `application/zip`. No other format is guessed. A URL the built-in loaders take by its extension (`.tif`, `.tiff`, `.cog`, `.pmtiles`, `.parquet`, `.geoparquet`, `.las`, `.laz`, and EPT `ept.json` URLs) is loaded before any download, so an `extensions` filter never sees it; a `dataType` hint still routes such a URL to its handler. A file no handler claims loads as it would without any handlers. The same 250 MB download limit applies as for any other URL.
+
+A handler only sees URL loads while its plugin is active. External plugins are never active by default, so a link that relies on one must activate it: add `&plugin=<name>` for a built-in plugin or one from the plugin registry, or open a `?url=` project that lists the plugin as active. A plugin installed from a file cannot be activated by `?plugin=`; use the project.
+
+A URL with no extension, such as a signed link or an API endpoint, cannot be matched by `extensions`. Declare a `dataTypes` hint name for it:
+
+```typescript
+app.registerFileHandler?.({
+  id: "my-plugin-taskdata",
+  name: "ISOXML TaskData",
+  extensions: [".zip", ".xml"],
+  dataTypes: ["isoxml"],
+  claim: (files) => files.filter((file) => file.entries?.some((e) => /TASKDATA\.XML$/i.test(e))),
+  open: async (files) => parseAndAddLayers(files[0].name, await files[0].arrayBuffer()),
+});
+```
+
+```text
+https://web.geolibre.app/?data=https%3A%2F%2Fapi.example.com%2Fdownload%2F42&dataType=isoxml&plugin=my-plugin-name
+```
+
+When a URL carries `dataType=isoxml` and a registered handler declares that name, the downloaded file goes straight to that handler's `open`, without the extension filter and without `claim`. Because `claim` never runs, `open` must check that the bytes are really what it expects and reject otherwise. Names are lower-case letters, digits and hyphens, at most 32 characters; invalid names are ignored with a warning. A hint in `?dataType=` or in `addData` is trimmed and compared case-insensitively (`IsoXml` means `isoxml`). `lidar` is built in and cannot be declared. If two handlers declare the same name, the first one to declare it keeps it; replacing a handler keeps the hints it owned and never takes one another handler owns. A hint no handler declares is ignored. `dataType` pairs with `data` by position, and the embed `addData(url, { dataType })` option takes the same names. A hint that a handler declares cannot be combined with a `style`, since the plugin opens the file itself; the load fails before downloading, and no style is requested. A hint no handler declares, and `lidar`, are not affected. A malformed hint (not lower-case letters, digits and hyphens, or longer than 32 characters) is ignored with a console warning, both in `?dataType=` and in the embed `addData` option.
+
+`?data=` loads at startup, before every plugin has activated, so every download outside the read-only viewer waits for plugin activation (the project restore and the `?plugin=` link, including registry plugins that still need a trust decision) before it is offered to the handlers, even when no handler is registered yet, because a handler may be about to register. The wait has one absolute limit of 15 seconds, counted from the first load; after that, or as soon as activation has finished, later loads do not wait. A URL that needs no download, such as a `.tif` URL, never waits. `open` returns no layers: the handler adds its own, and `addData` resolves with the ids of the layers that appeared. The layers counted as the handler's are the ones that appear while its `open` runs. A layer the user adds before `open` starts or after it returns is left alone, but one the user adds while `open` runs cannot be told apart from the handler's, so it is counted as the handler's. If `open` rejects, or the load is aborted, the layers the handler added are removed and the load fails with the error under your `name`.
+
+A file loaded by URL is untrusted input, exactly like a dropped file. Anyone who can get a user to open a shared `?data=` link, or a host page that is allowed to send `addData`, can make bytes of its choosing reach `claim` and `open` of every active plugin's handler (and, with a `dataType` hint, `open` of the plugin it names, without `claim`). Treat the bytes, the file name and the zip entries as hostile: validate before parsing, bound memory and time, and never run or evaluate their content.
+
+URL loads run one at a time (the startup `?data=` load and the embed `addData` command share one queue), so a handler never runs for two URL loads at once.
+
+URL loads reach handlers only where drops are allowed: not in the read-only viewer (`layout=viewer`) and not when a deployment does not grant `data:add`. There the file loads as it would without handlers.
+
 ## Following the app language
 
 The GeoLibre UI is translated with react-i18next, but a plugin renders its panels as plain DOM and cannot use the host's React hooks. Four methods bridge that gap:
@@ -1522,6 +1771,34 @@ Built-in plugins (in `packages/plugins`) follow the same contract with two helpe
 - `pluginDisplayTitle(app, pluginId, name)` returns a panel-title getter that reads `toolbar.plugin.<pluginId>`, the plugin's name as the Plugins menu shows it, so the dock header and the menu entry stay in the same language.
 
 Their strings live in GeoLibre's bundled catalogs (`apps/geolibre-desktop/src/i18n/locales/*.json`) rather than in `registerTranslations`, and the catalog test requires every locale to carry them (see `docs/i18n.md`).
+
+## Reading S3 objects
+
+`app.resolveReadableUrl(url)` turns a data URL into one a plain HTTP reader can read, the same way GeoLibre's own layers do. A plugin that reads files from S3 (an index and the files it lists, images, tiles) calls it for each URL and hands the result to `fetch`, an `<img>`, or a loader:
+
+- An `s3://` (or S3 HTTPS) URL in a bucket a configured **S3 connection** (Settings → Cloud storage) covers resolves to a **presigned** HTTPS URL. On the desktop a connection can use an AWS profile (including SSO), the environment, or an instance role; in the browser only access keys.
+- Any other `s3://` URL resolves to its public HTTPS object URL (anonymous read). An `s3://` URL with an invalid bucket name is returned unchanged; one whose key has a `.` or `..` segment rejects, since no URL can address it.
+- Every other URL is returned unchanged (surrounding whitespace is trimmed), so a plugin can call it for every URL it reads.
+
+It takes an optional `AbortSignal` as its second argument and rejects once that signal aborts.
+
+```typescript
+const resolve = (url: string) => app.resolveReadableUrl?.(url) ?? Promise.resolve(url);
+
+const indexUrl = "s3://my-bucket/datasets/a/index.json"; // chosen by the user
+const index = await (await fetch(await resolve(indexUrl))).json();
+// Resolve each file against the s3:// URL when you read it.
+const image = document.createElement("img");
+// The preview sits beside the index, so append its name to the index's folder.
+image.src = await resolve(indexUrl.slice(0, indexUrl.lastIndexOf("/") + 1) + index.preview);
+```
+
+The snippet appends the file name as written. An `s3://` URL takes its key literally, so a space or a `%` needs no encoding, but a `?` or `#` ends the key there. For a key that contains either, pass the object's S3 HTTPS URL with the key percent-encoded instead (`https://my-bucket.s3.amazonaws.com/datasets/a/a%23b.png` for the key `datasets/a/a#b.png`). Check names with `..` or a leading `/` before appending them.
+
+- **Secrets never reach the plugin**, only signed URLs. A signed URL does carry the access key ID, and with temporary credentials the session token, but never the secret key. It is still a read capability: a plugin can ask for any object in a bucket a connection covers, not only the ones the user picked, so install only plugins you trust with that data (plugins run with the app's full trust, as everywhere else in this API).
+- **Signed URLs expire** within 12 hours (sooner with temporary credentials); a connection set to anonymous access returns a plain, non-expiring public URL. Resolve again when you need a URL instead of storing it, and save the `s3://` URL, never a signed one, in project state.
+- It rejects when the bucket is covered but its credentials cannot be resolved (an expired SSO session, for example). Show the message; the user fixes the connection in Settings.
+- The bucket's CORS rules still apply to `fetch` in the webview. On the desktop, `app.fetchArrayBuffer(signedUrl)` tries the native HTTP client first, which CORS does not restrict; it falls back to the webview (where CORS applies) for 401/403 responses and for hosts the native client cannot reach. `<img>` elements need no CORS.
 
 ## Saving credentials
 
@@ -1717,6 +1994,8 @@ such as broker references in layer source or metadata instead when recipients
 need them.
 
 Manifest paths must be relative zip paths with forward slashes, no leading slash, no backslashes, and no `..` segments. External plugins cannot set `activeByDefault` on the exported plugin object, and the manifest-level flag is honored only for bundled drop-ins (see "Bundled plugins" above); saved project state can still reactivate an external plugin by ID after the zip is loaded.
+
+The optional `capabilities` field accepts an array of self-declared capability labels (`"network"`, `"filesystem"`, `"sidecar"`, `"mapWrite"`, `"ui"`). Manage Plugins surfaces them as advisory badges on installed archive plugins; they are informational and are not enforced at runtime.
 
 The optional `style` CSS is injected globally into the host document, not scoped to the plugin. Plugin authors are responsible for scoping their selectors (for example with a plugin-specific class prefix) so broad rules do not restyle the rest of the app. Injected CSS can also issue network requests through `url()` references and `@import`, so a plugin stylesheet can load external fonts, images, or additional sheets; treat plugin CSS with the same trust expectations as plugin code.
 
@@ -2000,6 +2279,18 @@ const stop = app.onMapCrsChange?.((crs) => (status.textContent = describe(crs)))
 // in deactivate: stop?.();
 ```
 
+`app.setMapCrs(id)` switches the map, for a layer the user picked that only
+lines up in its own CRS. `id` is a preset id or `"EPSG:<code>"`, and `null` goes
+back to the default map. It does what choosing the CRS in Settings does,
+including marking the project unsaved, so call it on a user action rather than
+on activation. It resolves to `false`, leaving the map alone, when the value
+cannot be drawn or the renderer is not MapLibre:
+
+```ts
+const switched = await app.setMapCrs?.("EPSG:32632");
+if (switched) app.addWmsLayer?.(/* ... */);
+```
+
 ### Reading the viewport
 
 A catalog or service browser that narrows its search to what the user can see
@@ -2114,7 +2405,7 @@ only for the shared surface; a mapbox-gl map has none of MapLibre's extensions:
   MapLibre-only (Overture Maps instead asks `maplibre-gl-overture-maps` for
   plain `.pmtiles` URLs, which mapbox-gl 3.30+ reads through its own tile
   provider). `setTransformRequest` — Mapbox takes `transformRequest`
-  only at construction, so tile request headers (`setLayerRequestHeaders`,
+  only at construction, so tile request headers (`setLayerRequestHeaders`, `setUrlRequestHeaders`,
   GeoLens private rasters) are MapLibre-only. Custom `CustomLayerInterface` layers
   (`capabilities.customLayers` is false on Mapbox). The terrain camera helpers
   (`calculateCameraOptionsFromCameraLngLatAltRotation`,
@@ -2196,23 +2487,29 @@ over its canvas — so the scoped CSS in `index.css` keeps applying — and hand
   shapes MapLibre's globe projection answers with, so a control keeps running
   instead of throwing mid-render.
 - `setStyle(url)`, routed to the project basemap.
+- Style Spec mutations (`addSource`, `removeSource`, `addLayer`, `removeLayer`,
+  `setPaintProperty`, `setLayoutProperty`, `setFilter`, `getStyle`,
+  `queryRenderedFeatures`, `querySourceFeatures`, and layer-scoped pointer
+  events) are recorded into a shadow style, matching the ArcGIS control host.
+  Layers mirrored into the GeoLibre store draw through `CesiumLayerSync`; other
+  GeoJSON layers draw as ground-clamped globe entities (see "Plugin controls"
+  in [the Cesium renderer](cesium-renderer.md)).
 
-Everything that paints through the Mapbox Style Spec, including `addSource`,
-`removeSource`, `addLayer`, `removeLayer`,
-`setPaintProperty`, `setLayoutProperty`, `getStyle` — **throws**. That is the
-honest boundary: a control that draws its own map layers has no globe
-representation, and a silent no-op would leave it reporting success while
-nothing appears. `addMapControl` catches the throw and returns `false`, so a
-control that trips it fails to mount rather than taking plugin activation down
-with it. A plugin whose control needs those methods should keep the default
-`engines: ["maplibre"]` and, if the globe matters, add a Cesium branch through
-`app.getCesiumScene()`.
+Only `addLayer` with `type: "custom"` **throws**: a MapLibre custom layer
+expects MapLibre's own WebGL render pass, which does not exist on the globe, so
+a silent no-op would leave a control reporting success while nothing appears.
+`addMapControl` catches the throw and returns `false`, so a control that trips
+it fails to mount rather than taking plugin activation down with it. A plugin
+that needs custom WebGL or Cesium-native 3D geometry can add a globe branch
+through `app.getCesiumScene()`, or keep the default `engines: ["maplibre"]`.
 
 ### Updating the browser address
 
 The web host keeps `lat`, `lon`, and `zoom` synchronized with the primary map
 view, debounced with `history.replaceState` so movement does not add Back
-history entries. When a project URL also carries coordinates, that view overrides
+history entries, and `crs` with the CRS the map enters or leaves (a link's `crs`
+that does not resolve stays as written). When a project URL
+also carries coordinates, that view overrides
 the project's saved center and zoom. Plugins can publish their current search state through the
 optional, plugin-scoped API:
 
@@ -2223,7 +2520,7 @@ app.setUrlParameters?.(new URLSearchParams({ ingvTime: "30d", ingvMag: "3,8" }))
 Declare each writable name in `urlParameterNames`. Each call replaces all of
 that plugin's declared parameters: omitted names are removed, and repeated
 values are preserved. Other query parameters, the fragment, and history state
-are retained. Host parameters such as `url`, `plugin`, `lat`, `lon`, and `zoom`
+are retained. Host parameters such as `url`, `plugin`, `lat`, `lon`, `zoom`, and `crs`
 are reserved, even if declared by a plugin. Use plugin-specific names to avoid
 collisions with other plugins. A query name belongs to the first plugin that
 registers it for writes; later plugins can still read it through URL dispatch,

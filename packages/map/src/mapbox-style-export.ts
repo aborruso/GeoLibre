@@ -16,6 +16,7 @@ import {
   fillExtrusionPaint,
   fillPaint,
   heatmapPaint,
+  heatmapWeightMax,
   linePaint,
 } from "./style-mapper";
 
@@ -32,17 +33,21 @@ const DEFAULT_TEXT_FONT = ["Open Sans Regular", "Arial Unicode MS Regular"];
 
 /**
  * Strip the `*-layer-opacity` properties `fillPaint` / `linePaint` emit to
- * elect MapLibre's blend-mode composite path (see `layer-blend-modes`).
+ * elect MapLibre's blend-mode composite path (see `layer-blend-modes`), and
+ * the `null` resets they emit for an unset property (a solid line's
+ * `line-dasharray`), which a style document cannot carry.
  *
- * They are MapLibre 6 additions that Mapbox GL rejects outright, and an
- * exported style is a portable fragment meant to drop into either renderer.
- * Nothing is lost by dropping them: a blend mode is a GeoLibre render-loop
- * concern with no style-spec representation, so it cannot travel in a style
- * file at all.
+ * The layer opacities are MapLibre 6 additions that Mapbox GL rejects
+ * outright, and an exported style is a portable fragment meant to drop into
+ * either renderer. Nothing is lost by dropping them: a blend mode is a GeoLibre
+ * render-loop concern with no style-spec representation, so it cannot travel
+ * in a style file at all.
  */
 function withoutLayerOpacity<T extends Record<string, unknown>>(paint: T): T {
   const { "fill-layer-opacity": _fill, "line-layer-opacity": _line, ...rest } = paint;
-  return rest as unknown as T;
+  return Object.fromEntries(
+    Object.entries(rest).filter(([, value]) => value !== null),
+  ) as unknown as T;
 }
 
 const MIN_LAYER_ZOOM = DEFAULT_LAYER_STYLE.minZoom;
@@ -73,7 +78,8 @@ export interface MapboxStyleExportResult {
 export type ExportableLayer = Pick<
   GeoLibreLayer,
   "id" | "name" | "type" | "style" | "opacity" | "visible" | "quickFilters" | "filterExpression"
->;
+> &
+  Partial<Pick<GeoLibreLayer, "levelFilter">>;
 
 export interface MapboxStyleExportOptions {
   /**
@@ -199,20 +205,23 @@ function buildLabelLayer(
   }
 
   // Labels at the default 0/24 inherit the layer's own zoom window, so
-  // intersect the label range with the style range (tighter bound on each end),
-  // matching the live map's intersectZoomRange behavior.
+  // intersect the raw label range with the normalized style range (tighter
+  // bound on each end), matching the live map's intersectZoomRange behavior.
   const labelMin = clampZoom(labels.minZoom, MIN_LAYER_ZOOM);
   const labelMax = clampZoom(labels.maxZoom, MAX_LAYER_ZOOM);
-  const styleMin = clampZoom(styleValue(style, "minZoom"), MIN_LAYER_ZOOM);
-  const styleMax = clampZoom(styleValue(style, "maxZoom"), MAX_LAYER_ZOOM);
+  const rawStyleMin = clampZoom(styleValue(style, "minZoom"), MIN_LAYER_ZOOM);
+  const rawStyleMax = clampZoom(styleValue(style, "maxZoom"), MAX_LAYER_ZOOM);
+  const styleMin = Math.min(rawStyleMin, rawStyleMax);
+  const styleMax = Math.max(rawStyleMin, rawStyleMax);
   const intersectedMin = Math.max(labelMin, styleMin);
   const intersectedMax = Math.min(labelMax, styleMax);
-  // Swap if the two ranges do not overlap so the spec never gets min > max.
-  const zoomMin = Math.min(intersectedMin, intersectedMax);
-  const zoomMax = Math.max(intersectedMin, intersectedMax);
+  // Collapse disjoint ranges into an empty half-open interval [z, z) rather
+  // than swapping bounds into the excluded gap.
+  const zoomMin = Math.min(MAX_LAYER_ZOOM, intersectedMin);
+  const zoomMax = intersectedMin > intersectedMax ? zoomMin : intersectedMax;
   const range: { minzoom?: number; maxzoom?: number } = {};
   if (zoomMin > MIN_LAYER_ZOOM) range.minzoom = zoomMin;
-  if (zoomMax < MAX_LAYER_ZOOM) range.maxzoom = zoomMax;
+  if (zoomMax < MAX_LAYER_ZOOM || zoomMax === zoomMin) range.maxzoom = zoomMax;
 
   return {
     id: `${idBase}-label`,
@@ -383,7 +392,7 @@ export function buildMapboxStyle(
         source: sourceKey,
         ...zoom,
         filter: withRuleVisibility(POINT_FILTER),
-        paint: heatmapPaint(style, opacity),
+        paint: heatmapPaint(style, opacity, heatmapWeightMax(style, geojson ?? undefined)),
         layout: { visibility },
       } as LayerSpecification);
     } else if (effectiveRenderer === "cluster") {

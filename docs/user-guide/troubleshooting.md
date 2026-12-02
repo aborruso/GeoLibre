@@ -53,6 +53,11 @@ categories:
 | `network` | Failed requests: an HTTP error status such as `GET 404 Not Found`, or a request that never completed (`request failed (network/TLS/CORS)` or `timed out`), with a hint about the likely cause. |
 | `runtime` | Uncaught exceptions and promise rejections, a part of the interface that crashed, and plugin failures. |
 
+When a map style asks for an icon its sprite lacks, as the default basemap does
+for some places at street level, MapLibre warns `Image "…" could not be loaded`
+and the map draws that label without an icon. Those entries are recorded as
+info: they are listed, but not counted in the status bar.
+
 The filter buttons along the top show all entries, errors, warnings, or network
 entries. By default only failed requests are logged; tick
 **Log all network requests** to record successful and aborted requests too from
@@ -118,6 +123,19 @@ instead. Conversion runs in the browser, so very large files are refused as too
 large to convert safely; convert those yourself with
 `gdal_translate -of COG` or `rio cogeo create`, then load the result. See
 [Supported Data Formats](../data-formats.md).
+
+### Dropped files do not load in the Flatpak app
+
+The Flatpak package runs in a sandbox without access to your files. The Add data
+menu's file dialogs go through the desktop portal and always work, but a file
+dragged from a file manager that does not use the portal arrives as a path the
+sandbox cannot read. GeoLibre then reports that the sandbox cannot read the
+dropped file. Open the file from the Add data menu instead, or give the app
+read-only access to the folder that holds your data, then restart GeoLibre:
+
+```bash
+flatpak override --user --filesystem=/path/to/your/data:ro app.geolibre.GeoLibre
+```
 
 ### "This project is too large to save"
 

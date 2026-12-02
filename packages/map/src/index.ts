@@ -8,6 +8,7 @@ export {
   ArcgisEngine,
   ARCGIS_CAPABILITIES,
   ARCGIS_DECK_CAPABILITIES,
+  arcgisSceneMode,
   type ArcgisEngineMessages,
 } from "./arcgis-engine";
 export {
@@ -26,6 +27,7 @@ export { ARCGIS_SDK_CDN, ARCGIS_SDK_HOST, ARCGIS_SDK_VERSION } from "./arcgis-sd
 export { MapboxEngine, MAPBOX_CAPABILITIES } from "./mapbox-engine";
 export { rendererCapabilities } from "./renderer-capabilities";
 export { resolveMapCrs, type ResolvedMapCrs } from "./map-crs";
+export { requestInitialMapCrsFrame } from "./active-map-crs";
 export {
   isMapboxSupportedLayer,
   mapboxUnsupportedStyleSettings,
@@ -49,6 +51,28 @@ export {
   type FeatureSelectionRequest,
   type FeatureSelectionShape,
 } from "./feature-selection";
+export {
+  cancelActiveFeatureSelection,
+  FEATURE_SELECTION_CANCEL_EVENT,
+  FEATURE_SELECTION_FINISH_EVENT,
+  FEATURE_SELECTION_UNDO_EVENT,
+  finishFeatureSelection,
+  getFeatureSelectionUiState,
+  subscribeFeatureSelectionUiState,
+  undoFeatureSelectionVertex,
+  type FeatureSelectionUiState,
+} from "./map-feature-selection";
+export { MAX_MOBILE_PIXEL_RATIO, resolveMapPixelRatio } from "./mobile-pixel-ratio";
+export {
+  buildIdentifyQueryGeometry,
+  isTouchIdentifyActive,
+  queryIdentifyFeatures,
+  sortIdentifyFeaturesByGeometryPriority,
+  TOUCH_IDENTIFY_HIT_RADIUS_PX,
+  type GeometryTypedFeature,
+  type IdentifyQueryGeometry,
+  type IdentifyScreenPoint,
+} from "./touch-identify";
 export { PANEL_RESIZE_END_EVENT, PANEL_RESIZE_START_EVENT } from "./map-resize";
 export { SecondaryMapCanvas, type SecondaryMapCanvasProps } from "./SecondaryMapCanvas";
 export { CesiumCanvas, type CesiumCanvasProps } from "./CesiumCanvas";
@@ -57,7 +81,18 @@ export { getPrimaryCesiumControlHost } from "./cesium-control-host";
 // a value export here would drag the widget chrome onto the 2D boot path that
 // `CesiumCanvas`'s dynamic import exists to keep it off.
 export type { CesiumWidgetControlLabels } from "./cesium-widget-controls";
-export { isCesiumSupportedLayerType } from "./cesium-layer-sync";
+export {
+  isCesiumSupportedLayerType,
+  type CesiumPointCloudBridge,
+  type CesiumPointCloudSnapshot,
+  type CesiumPointCloudSummary,
+} from "./cesium-layer-sync";
+export type {
+  PointCloudClassStyle,
+  PointCloudClassStyleMap,
+  PointCloudColorScheme,
+} from "./cesium-point-cloud";
+export type { PointCloudNodeRange } from "./cesium-point-cloud-stream";
 export {
   classifyLayer,
   type LayerKind,
@@ -122,7 +157,9 @@ export {
   encodeTerrariumDem,
   registerCogDemSource,
   type CogDemErrorCode,
+  type CogDemFallback,
 } from "./cog-dem-source";
+export { createTerrariumFallback, type TerrariumFallbackOptions } from "./terrarium-fallback";
 export {
   detectGeometryProfile,
   getLayerBounds,
@@ -158,6 +195,7 @@ export { isPlaceholderLayer, placeholderMessage } from "./placeholders";
 export {
   buildProtomapsBasemapStyle,
   registerOfflineBasemapStyle,
+  registerPersistentOfflineBasemapStyle,
   evictOfflineBasemapStyle,
   isOfflineBasemapSentinel,
   OFFLINE_BASEMAP_SENTINEL_PREFIX,
@@ -178,7 +216,9 @@ export {
   ensureRemotePMTilesArchive,
   hasPMTilesArchive,
   registerPMTilesArchive,
+  registerPMTilesRangeSource,
   unregisterPMTilesArchive,
+  unregisterPMTilesSource,
 } from "./pmtiles-archive";
 export { setExternalDeckLayerOrderHandler } from "./layer-sync";
 export {
@@ -219,6 +259,7 @@ export {
 export { applyQmlImport, parseQml, type QmlImportResult } from "./qml-import";
 export { loadMarkerSvgImage, markerIconSizeValue, renderMarkerCanvas } from "./markers";
 export {
+  isArcGISImageServiceLayer,
   setWmsIdentifyFetcher,
   setWmsIdentifyProjectionResolver,
   type WmsIdentifyFetcher,

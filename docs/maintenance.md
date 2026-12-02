@@ -61,6 +61,16 @@ at zoom >= 12 on Mesa GPUs without them). Before bumping it, confirm
   `backend/geolibre_server/geolibre_server/app/conversion.py`), and the dialog
   validates against whichever engine is about to run.
   `tests/wasm-convert.test.ts` fails if the mirror drifts.
+- **`RoutingGraph` mirrors the JS network search.** The local network tools
+  (`packages/processing/src/local-network.ts`) run their Dijkstra, A* and
+  turn-rule searches in geolibre-wasm's `RoutingGraph` when it loads
+  (`local-network-wasm.ts`) and fall back to `LocalNetwork.searchJs`
+  otherwise. The Rust search copies the JS one step for step (heap, tie
+  order, budget charging, the weighted stop), so the two must change
+  together: a search change in either repo needs the same change in the
+  other. `tests/local-network-wasm.test.ts` runs randomized networks and the
+  whole routing suite through both engines and fails on any difference; it
+  skips itself only when the installed geolibre-wasm has no `RoutingGraph`.
 - **`DISTANCE_SEGMENTS` / `NON_DISTANCE_NAMES`**
   (`apps/geolibre-desktop/src/lib/whitebox-distance-params.ts`) decide, by
   parameter _name_, which Whitebox parameters are ground distances and so get the
@@ -89,6 +99,47 @@ fail again with "Unsupported data format/bitsPerSample";
 
 ### `maplibre-gl`
 
+MapLibre is pinned to an exact version (6.20.0, style spec 26.11.0, both also
+in the root `overrides`). Dependabot does not move the overrides, so a bump PR
+that leaves them behind nests a second `maplibre-gl` and fails the build with
+`... is not assignable to parameter of type 'IControl'`; move all of them
+together.
+
+- **The camera has no transform from 6.19.** MapLibre 6.19 removed its
+  `Transform` classes: `map._camera` keeps its state in a store and derives a
+  read-only `projectedCamera`, and the per-projection camera math
+  (`getCameraAltitude`, `isLocationOccluded`, ...) is no longer reachable from
+  the map. Three places stand in for it, each with a test against the installed
+  engine:
+  - `map-transform-compat.ts` gives `@deck.gl/mapbox` a `map.transform` that
+    reads `height`, `elevation` and `_nearZ`/`_farZ` from the live
+    `projectedCamera`, and re-exposes `map.painter.transform` delegating to
+    `map.transform` for `@dvt3d/maplibre-three-plugin` (used by
+    `maplibre-gl-splat`, which reads `painter.transform.fov` and camera fields
+    in `MapScene` / `CameraSync`) (`tests/map-transform-compat.test.ts` and
+    `tests/upstream-contracts.test.ts`). Without it deck.gl overlays throw once
+    terrain is on and Gaussian Splatting fails to open.
+  - `cameraAltitudeFromProjectedCamera` (same file) mirrors MapLibre's
+    `getCameraAltitude` for the Eye alt readout; its test compares it with the
+    installed engine's own camera math on Mercator and globe cameras.
+  - `globe-popup-occlusion.ts` reads the opacity MapLibre's own
+    `Popup._updateOpacity` writes, since there is no transform left to ask
+    (`tests/globe-popup-occlusion.test.ts`).
+- **Blend composites** follow the renderer, not just the spec. Style spec 26.9
+  lists `fill-extrusion-layer-opacity`, but GL JS does not implement it yet
+  (its `sdk-support` is maplibre-gl-js#4492), so `COMPOSITE_LAYER_TYPES` stays
+  fill and line. `tests/layer-blend-modes.test.ts` counts only the
+  `*-layer-opacity` properties the reference JSON marks as supported in js, so
+  it fails once extrusions can composite and the caveat can be lifted.
+- **Print-capture pole visibility** uses public projection/unprojection in
+  production. `tests/print-visible-poles.test.ts` also exercises the installed
+  package's private camera modules (`src/camera/*`: a globe camera view state,
+  `projectCamera`, `getCameraMath`) with a pitched southern camera that sees
+  only the North Pole. Keep this test aligned with the installed engine on
+  upgrades. A pole projected inside the viewport can still be occluded;
+  capture metadata requires an unprojection round trip and records image pixels
+  so layout crops can exclude the pole correctly.
+
 - **`GLOBE_CONTROL_TOGGLE_SELECTOR`** (`packages/map/src/globe-control-toggle.ts`)
   mirrors the class names MapLibre's own `GlobeControl` puts on its toggle button
   — `maplibregl-ctrl-globe` and `maplibregl-ctrl-globe-enabled`, swapped on every
@@ -103,7 +154,8 @@ fail again with "Unsupported data format/bitsPerSample";
   one canvas and ships no per-layer blend API (upstream draft:
   maplibre/maplibre-gl-js#8073). The wrappers are `Painter.prototype.renderLayer`
   (brackets one layer's draws), `Painter.prototype.useProgram` (tells the
-  layer-opacity composite draw from the draws feeding it), and
+  layer-opacity composite draw, program `layerComposite` since maplibre-gl 6.18
+  and `layerOpacity` before, from the draws feeding it), and
   `Context.prototype.setColorMode` (the single place every draw resolves GL blend
   state). Fill and line layers additionally get `fill-layer-opacity` /
   `line-layer-opacity` pinned just under 1 by `style-mapper`, which elects
@@ -137,6 +189,52 @@ fail again with "Unsupported data format/bitsPerSample";
   GeoJSON on a custom CRS map silently draws in the wrong place (MapLibre only
   warns). After a bump, run `tests/map-crs.test.ts` and pick a preset under
   **Settings → Map** with a GeoJSON layer on the map.
+- **Map CRS fits** (`MapController.guardMapCrsFits`, issue #3516) replace
+  `fitBounds` on the map instance so fits that plugin controls make directly
+  (the PMTiles panel) stay on a custom CRS's tile grid. They assume MapLibre
+  clamps the camera center to the grid, draws the grid 512 px wide at zoom 0
+  (`cameraForMapCrsBox`), and that `fitBounds` stays an own-instance-overridable
+  method that MapLibre itself does not rely on internally. The guard also covers the
+  frame applied when a CRS is entered (`applyMapCrs` fits the preset's
+  `bounds`), so a new preset whose box straddles its grid edge is framed on
+  the clipped part. After a bump, run
+  `tests/map-crs-fit.test.ts`, then on `?crs=earth-arctic` add
+  `https://data.geolibre.app/knoxville_buildings.pmtiles`: the camera must stay
+  on the Arctic view and Zoom to layer must explain why it cannot move.
+
+### `mapbox-gl`
+
+Mapbox is pinned to an exact version (3.36.0, checked against Mapbox Standard
+with a valid access token). Keep the npm version, CDN version, and integrity
+hashes together, and repeat the `e2e/mapbox-*.spec.ts` run with `MAPBOX_TOKEN`
+set before taking the next upgrade.
+
+Mapbox GL JS v2+ is proprietary, so it must never enter a build: the app loads
+it from Mapbox's CDN (`packages/map/src/mapbox-gl-loader.ts`) and the npm package
+is there only for types. A bump must update `MAPBOX_GL_VERSION` and both
+`*_INTEGRITY` hashes in that file; `tests/mapbox-gl-loader.test.ts` computes the
+expected values from the installed package and fails until they match. A
+runtime import of `mapbox-gl`, direct or transitive, fails the build
+(`thirdPartyLicensePlugin` in `apps/geolibre-desktop/vite.config.ts`). The
+script runs under `script-src`, which lists the CDN path; the stylesheet is
+fetched and inlined because `style-src` lists no external host. Playwright's
+`vite preview` sends no CSP, so the e2e suite cannot catch a policy mismatch. A
+`GEOLIBRE_NO_EXTERNAL_CDN=1` build refuses to load the renderer.
+
+MapLibre and Mapbox both use a `_classRegistryKey` property, and MapLibre sets it
+permanently on the global `Set` and `Error`, which stops every Mapbox tile from
+loading. `apps/geolibre-desktop/vite-plugins/isolate-maplibre-registry.ts` renames
+MapLibre's copy at build time. A CI run can't see this failure without a real
+Mapbox token, so after a bump of either package, load a Mapbox style with one.
+
+The Mapbox engine's plugin-layer mirror (`mirrorPluginLayerState` in
+`packages/map/src/mapbox-engine.ts`) identifies a plugin's native layer by the
+style's own layer object, `style.getOwnLayer(id)`, an internal, because
+`map.getLayer` returns a fresh `serialize()` copy on every call.
+`OwnedPaintResets` keys what GeoLibre wrote on that object, so a cleared dash
+or blur resets only GeoLibre's own value. Without `getOwnLayer` nothing is
+owned and dashes on plugin layers stop resetting to solid, silently;
+`tests/upstream-contracts.test.ts` checks both halves in the bundle.
 
 ### `@deck.gl/mapbox` and `@deck.gl/maplibre`
 
@@ -158,6 +256,23 @@ down once that cache fills. After bumping deck.gl or loaders.gl, run
 `tests/arcgis-i3s-tiles.test.ts`: its real-`Tileset3D` case fails if the field
 is renamed or no longer starts at 32 MB. If upstream starts honouring the
 option, the helper can go.
+
+### `@deck.gl/geo-layers` — I3S mesh layer replaced
+
+deck.gl's `Tile3DLayer` draws ArcGIS I3S nodes with its own `MeshLayer`, which
+shades them through luma.gl's PBR material module. From deck.gl 9.4 / luma.gl
+9.4 that draws nothing on WebGL (every fragment transparent, no error), so no
+I3S scene layer rendered from the 9.3 → 9.4 bump (#2395) until GeoLibre
+replaced the layer. `packages/plugins/src/plugins/i3s-mesh-layer.ts` is deck.gl
+9.3's I3S mesh layer without the PBR module, passed to `Tile3DLayer` as
+`_subLayerProps.mesh.type` in `arcgis-i3s-tiles.ts`.
+
+After bumping deck.gl or luma.gl, load **Add data → 3D Tiles layer → Load sample
+data → San Francisco Buildings (ArcGIS I3S)** on the Positron background (Liberty
+draws its own 3D buildings, which look like I3S ones) and check the textured
+buildings draw. To see whether upstream fixed its layer, drop the
+`_subLayerProps` override and check again; if it draws, delete
+`i3s-mesh-layer.ts`.
 
 ### `@maplibre/maplibre-gl-style-spec`
 
@@ -213,6 +328,14 @@ black — it declines the stack.
   any of these packages, activate every migrated Web Services plugin and verify that
   its catalog renders, resizing the GeoLibre dock preserves the content, and
   no vendor panel remains under the map container.
+- **NASA Earthdata panel Add date fallback.** GeoLibre turns on the control's
+  `defaultDateFallback` option (0.2.0+), so a panel Add of a time-enabled layer
+  probes the zoom-0 tile at its default date and adds the newest earlier date
+  with imagery (#3259). This used to be a GeoLibre wrapper around the
+  instance's `addLayer`. The probe's behaviour (de-duplicating a repeat Add,
+  passing adds with a `date` or `key` straight through, adding nothing after
+  `onRemove`, which deactivating the plugin runs) is upstream's and tested
+  there; `tests/nasa-earthdata-options.test.ts` checks GeoLibre turns it on.
 
 ### `maplibre-gl-components` (`packages/plugins/package.json`)
 
@@ -254,16 +377,37 @@ black — it declines the stack.
   real archive, through the real `layeradd` handler into the store, and fails if
   the id scheme moves or the selection stops reaching the handler.
 
-- **The MeasureControl's `_panel` and `_sourceId`**
-  (`packages/plugins/src/plugins/terrain-measure.ts`, via `measurePanelElement`
-  and `measureSourceId`) are private members that only the control knows: the
-  panel carries GeoLibre's Terrain (3D)/heading sections and the resize styling,
-  and the source id is how `lidar-measure-mirror.ts` finds the geometry it
-  redraws above a LiDAR point cloud (#2533). Both readers warn and fall back to
-  doing nothing on a rename; `tests/upstream-contracts.test.ts` builds a real
-  `MeasureControl` and fails if either field is gone. After a bump, still
-  confirm the Terrain section appears and a measured line shows inside a point
-  cloud.
+- **Line decorations on a PMTiles archive.** Flow arrows on a vector archive
+  are a GeoLibre-owned symbol layer on the control's source, and MapLibre
+  refuses to remove a source a style layer still reads. Since 0.32 every way
+  the control drops an archive removes the other style layers reading its
+  source first, so GeoLibre no longer wraps the private `_removeLayer`.
+  `tests/pmtiles-control-contract.test.ts` drives the real control on
+  MapLibre- and Mapbox-shaped maps and fails if the decoration strands the
+  source again.
+
+- **The AddVectorControl's layer id rule** (`upstreamUrlLayerId` /
+  `flatGeobufLayerName`, `packages/plugins/src/plugins/components/flatgeobuf.ts`)
+  mirrors how the FlatGeobuf panel's `AddVectorControl` names a layer: the
+  trimmed Layer Name field, else the URL's last path segment without its
+  extension, else a generated `addvec-*` id. The typed name is not on
+  `AddVectorLayerInfo`, so GeoLibre reads it from the field and, failing that,
+  from an id that is not the URL-derived one. If the rule drifts, a typed name
+  still wins while the field holds it, but a URL-named layer shows its raw id
+  (undecoded) instead of the file name. `tests/flatgeobuf-layer-name.test.ts`
+  uses a fake control, so after a bump add a FlatGeobuf URL with and without a
+  Layer Name and check the Layers panel.
+- **The MeasureControl's panel and source id** come from its public
+  `getPanelElement()` and `getSourceId()` (0.32+), read through
+  `measurePanelElement` / `measureSourceId`
+  (`packages/plugins/src/plugins/terrain-measure.ts`): the panel carries
+  GeoLibre's Terrain (3D)/heading sections and the resize styling, and the
+  source id is how `lidar-measure-mirror.ts` finds the geometry it redraws
+  above a LiDAR point cloud (#2533). Since 0.32 the control also re-adds its
+  measured line and polygon on `style.load` itself, which GeoLibre used to
+  heal after a basemap swap (#3471). After a bump, still confirm the Terrain
+  section appears, a measured line shows inside a point cloud, and a measured
+  line survives a basemap change.
 - **The measure paint** (`MEASURE_LINE_COLOR`/`MEASURE_LINE_WIDTH`/
   `MEASURE_FILL_COLOR`, `packages/plugins/src/plugins/lidar-measure-mirror.ts`)
   is passed to the control explicitly rather than left to its defaults, because
@@ -272,39 +416,44 @@ black — it declines the stack.
   `tests/lidar-measure-mirror.test.ts` asserts the pair agrees.
 - **Theme defaults for GUI-created overlays** (`themeHtmlControlOutputs`,
   `themeLegendControlOutputs`, `themeColorbarControlOutputs` in
-  `packages/plugins/src/plugins/components/{html,legend,colorbar}.ts`) wrap the
-  private factories `HtmlGuiControl._createHtmlControl`,
-  `LegendGuiControl._createLegend` and `ColorbarGuiControl._syncPositionControl`
-  (which keeps the per-corner outputs in the private `_positionControls` map),
-  then call each output's public `update({ backgroundColor, fontColor })` with
-  `var(--geolibre-bg)` / `var(--geolibre-fg)`. The GUI constructor's own
-  `backgroundColor`/`fontColor` options only style the editor panel and are not
-  forwarded, so this is the only way the on-map legend/colorbar/HTML surfaces
-  follow the app theme. A rename leaves the wrapper calling an undefined
-  function (the panel throws on Add) or skipping silently (the surface reverts
-  to upstream white). `createComponentsControl` (`maplibre-components.ts`)
-  applies the same wrappers, and adds the standalone `geolibre-*` theme class
-  plus `geolibre-grid-child` in each child's `onAdd`, to the ControlGrid's
-  internally created children. After a bump, toggle the app theme with a
-  legend, colorbar and HTML overlay on the map, from both the Controls menu and
-  the Components grid.
+  `packages/plugins/src/plugins/components/{html,legend,colorbar}.ts`) call
+  each GUI control's public `setOutputStyle` (0.32+) with
+  `GEOLIBRE_GUI_OUTPUT_STYLE` (`var(--geolibre-bg)` / `var(--geolibre-fg)`),
+  so the on-map legend/colorbar/HTML surfaces follow the app theme; the GUI
+  constructor's `backgroundColor`/`fontColor` options only style the editor
+  panel. `createComponentsControl` (`maplibre-components.ts`) applies the same
+  to the ControlGrid's internally created children, and still wraps each
+  child's `onAdd` to add the standalone `geolibre-*` theme class plus
+  `geolibre-grid-child`. After a bump, toggle the app theme with a legend,
+  colorbar and HTML overlay on the map, from both the Controls menu and the
+  Components grid.
 - **Theme overrides in `index.css`** assume the component/Layer
   Control/Street View stylesheets may load **after** `index.css` (they arrive
   with lazily imported chunks), so a same-specificity override loses. Overrides
   of single-class vendor rules are prefixed with `html` to win regardless of
   order; keep that when adding new ones.
+- **The Zarr layer popup table class** (`maplibre-gl-zarr-layer-popup-table`)
+  is re-themed in `index.css`: upstream hardcodes `#555`/`#333` cell text and
+  `#eee` row rules for a white popup, which is near-invisible on the dark
+  popover. `tests/upstream-contracts.test.ts` checks the class still ships;
+  after a bump, click a Zarr layer in dark mode and confirm the popup reads.
+- **The PMTiles feature-picking popup classes** (`maplibre-gl-pmtiles-popup*`)
+  are re-themed in `index.css` the same way: upstream hardcodes a white table
+  with a `#f0f0f0` header. `tests/upstream-contracts.test.ts` checks the
+  classes still ship; after a bump, enable feature picking on a PMTiles layer,
+  click a feature in dark mode and confirm the table follows the theme.
 
 ### `maplibre-gl-basemap-control` (`packages/plugins/package.json`)
 
 `BASEMAP_PANEL_SELECTOR` / `BASEMAP_ROW_SELECTOR` / `BASEMAP_ROW_ID_ATTR`
-(`packages/plugins/src/plugins/basemap-thumbnails.ts`) mirror the DOM the control
-renders — `.basemap-control-panel`, `.basemap-control-result`, `data-basemap-id` —
-which the Basemaps panel's thumbnails hook into to find rows and join each one
-back to its catalog entry. That package exports only
-`BasemapControl`/`BasemapDefinition`, so a renamed class fails nothing at build
-time: the queries stop matching and thumbnails silently stop appearing.
-`tests/basemap-thumbnails.test.ts` builds a real control and asserts its rendered
-panel against the mirror.
+(`packages/plugins/src/plugins/basemap-thumbnails.ts`) copy the DOM names the
+control renders and exports (0.15.0 and later): `.basemap-control-panel`,
+`.basemap-control-result` and `data-basemap-id`, which the Basemaps panel's
+thumbnails hook into to find rows and join each one back to its catalog entry.
+They stay copies so the thumbnails module does not pull the control's chunk;
+a renamed class would fail nothing at build time, so
+`tests/basemap-thumbnails.test.ts` compares them with the package's exports and
+builds a real control to assert its rendered panel.
 
 The same file's `hasUnresolvedPlaceholder` deliberately matches the **complement**
 of the tile tokens it substitutes rather than mirroring that package's credential
@@ -314,15 +463,14 @@ enumerating placeholder names.
 
 ### `maplibre-gl-vector` (`packages/plugins/package.json`)
 
-`MAX_VECTOR_BYTES` (`packages/plugins/src/plugins/remote-file-formats.ts`) mirrors
-`MAX_REMOTE_FILE_BYTES`, an **internal, unexported** constant in that package
-(2 GiB — DuckDB-WASM holds remote file sizes in 32 bits). It cannot be imported,
-so re-check `src/lib/utils/remote.ts` in that package and update the mirror if it
-moved. If it drifts, the remote-browse panels (Source Cooperative, Hugging Face)
-silently block GeoParquet the engine could now open, or offer an Add that is
-certain to fail. Updating the constant is enough: the limit the user is shown is
-rendered from it, not written into the copy. `tests/upstream-contracts.test.ts`
-reads the constant out of the published chunk and compares.
+`MAX_VECTOR_BYTES` (`packages/plugins/src/plugins/remote-file-formats.ts`) copies
+`MAX_REMOTE_FILE_BYTES`, which that package exports from 0.12.0 (2 GiB:
+DuckDB-WASM holds remote file sizes in 32 bits). It stays a copy so the browse
+panels never import the control's chunk. If it drifts, the remote-browse panels
+(Source Cooperative, Hugging Face) silently block GeoParquet the engine could
+now open, or offer an Add that is certain to fail. Updating the constant is
+enough: the limit the user is shown is rendered from it, not written into the
+copy. `tests/upstream-contracts.test.ts` compares it with the export.
 
 `remote-file-formats.ts` is the **single** home for this and the other
 format/reader/size rules those panels share — a per-panel copy would miss this
@@ -331,14 +479,15 @@ check, so add new browse panels against that module rather than duplicating it
 
 Adoption (`adoptVectorControlLayers` in `vector-layer-sync.ts`, #2715) hands the
 control's small GeoJSON-mode layers to GeoLibre, and leans on three things the
-package does not promise. `getLayerGeoJSON` must return the whole collection for
-a `renderMode: "geojson"`, `ingestMode: "table"` layer. `removeLayer` must drop
+package documents as API since 0.12.0. `getLayerGeoJSON` must return the whole
+collection for a `renderMode: "geojson"`, `ingestMode: "table"` layer. `removeLayer` must drop
 the layer's DuckDB table as well as its map source, or adoption keeps two copies
-of the data. And `KML_ICON_PROPERTY` mirrors the feature property the control's
+of the data (the drop is asynchronous and unreported). And `KML_ICON_PROPERTY`
+copies the exported `KML_ICON_URL_PROPERTY`, the feature property the control's
 KML/KMZ icon layer filters on (`__geolibre_kml_icon_url`); a layer carrying it
 stays with the control, so a rename upstream would adopt KML layers and drop
-their icons. Re-check all three on a bump (the contract test covers only
-`KML_ICON_PROPERTY`).
+their icons. Re-check all three on a bump (the contract test compares
+`KML_ICON_PROPERTY` with the export).
 
 ### `maplibre-gl-lidar` (`packages/plugins/package.json`) — half checked by the compiler
 
@@ -399,15 +548,18 @@ maplibre-gl-lidar's `nodeRanges` index points within a node.
 
 The `?data=` LiDAR deep link leans on two more things the compiler cannot see.
 `isStreamedLidarUrl` (`apps/geolibre-desktop/src/lib/data-url.ts`) copies the
-routing at the top of `LidarControl.loadPointCloud` (an `/ept.json` suffix or a
-`.copc.` anywhere in the URL streams; anything else downloads whole) so that only
-whole downloads get the size check. If upstream changes that routing, update the
-copy, or a streamed file gets a needless size check and a downloaded one skips
-it. `addLidarLayerFromUrl` also relies on `load` firing, and adding the store
-layer, before `loadPointCloud` resolves; it throws if not.
+package's exported `isStreamedPointCloudUrl` (0.22.0 and later), which
+`LidarControl.loadPointCloud` routes through (an `/ept.json` suffix or a
+`.copc.` in an http(s) URL streams; anything else downloads whole), so that only
+whole downloads get the size check. It stays a copy to keep the lidar chunk off
+the startup path. If upstream changes that routing, update the copy, or a
+streamed file gets a needless size check and a downloaded one skips it. Note
+that a COPC stream that fails falls back to a whole download, which then skips
+the size check. `addLidarLayerFromUrl` also relies on `load` firing, and adding
+the store layer, before `loadPointCloud` resolves; it throws if not.
 `tests/lidar-url-layer.test.ts` pins the GeoLibre side of both, and
-`tests/upstream-contracts.test.ts` fails if `loadPointCloud` stops routing on
-those strings. Re-read `loadPointCloud` on a bump.
+`tests/upstream-contracts.test.ts` compares the copy with
+`isStreamedPointCloudUrl` over a set of URLs.
 
 The point cloud annotator (`packages/plugins/src/plugins/point-cloud-annotation/`)
 edits the control's loaded points through the point-editing API the package
@@ -419,65 +571,70 @@ relies on them being the buffers the layers render from (for a streamed cloud,
 views of the loader's buffers). Saved labels are keyed by `nodeRanges`
 (`(node key, index - start)`), so a change in how the loaders order a node's
 points would silently re-apply labels to the wrong points. `ASPRS_CLASSES` in
-`classes.ts` hand-mirrors the package's unexported `CLASSIFICATION_COLORS`;
+`classes.ts` hand-mirrors the package's `CLASSIFICATION_COLORS` (exported since
+0.22.0, kept as a copy for the same startup reason);
 `tests/point-cloud-annotation.test.ts` reads the real colours back through
 `ColorSchemeProcessor` and fails on drift. Run
 `npx playwright test e2e/point-cloud-annotation.spec.ts --project=features` on
 a bump.
 
-### `maplibre-gl-layer-control` (`packages/map/package.json`) — private internals
+### `maplibre-gl-layer-control` (`packages/map/package.json`)
 
 `packages/map/src/layer-control-host.ts` drives the on-map layer control
-through its public options and adapter methods (including the layer-group
-methods added in 0.18.0), but it also reaches into private members the
-compiler cannot check; `LayerControlInternalState` in that file lists them:
+through its public API only (0.19.0 and later): the `basemapLayerIds` option
+when there is no fetchable basemap style URL, `setLayerState` to mirror store
+visibility, opacity and names into the built panel (and to add the Background
+row on styles with no root basemap layers), `setLayerOrder` to put the panel
+back after a reorder the store refused, and `isCollapsed` so a rebuild remounts
+an open control open. The compiler checks all of it. Rebuild semantics are not
+visible to it, so still drive the control in the app on a bump: toggle a
+grouped layer, reorder inside a group, and hide a group.
 
-- `panel` and the `.layer-control-item` / `.layer-control-checkbox` /
-  `.layer-control-opacity` / `.layer-control-name` DOM, to mirror store
-  visibility, opacity, and names into an already-built panel in place.
-- `state.layerStates` (same reason) and `state.collapsed`, read before a
-  rebuild so a control that was open is remounted open.
-- `basemapLayerIds`, seeded when there is no fetchable basemap style URL.
-- `buildLayerItems()`, called to add the Background row on styles with no root
-  basemap layers, and to redraw the rows after a reorder the store refused.
+### `maplibre-gl-splat` (`packages/plugins/package.json`)
 
-If upstream renames any of these, the panel stops following the store (or a
-rebuild closes the panel) without an error. `tests/upstream-contracts.test.ts`
-builds a real `LayerControl` and checks every member above and the row class
-names; it cannot check how a rebuild uses them, so still drive the control in
-the app on a bump: toggle a grouped layer, reorder
-inside a group, and hide a group. The fix belongs upstream as public API; this
-package is ours (`opengeos/maplibre-gl-layer-control`).
+`packages/plugins/src/plugins/components/splatting.ts` drives
+`GaussianSplatControl` through its public API only (0.3.0 and later): the
+`isIdReserved` option keeps generated `splat-N` / `model-N` ids off layers
+already in the store, a restore reloads each saved layer with
+`loadSplat`/`loadModel` under its saved `id` and placement with `flyTo: false`,
+the `splatload`/`modelload` events' `placement` is written onto the store layer
+so a restore can put the asset back, and `hide`/`show` keep a control mounted
+only for a restore out of sight. The compiler checks all of it;
+`tests/splatting-restore.test.ts` drives a fake with that API. After a bump,
+load a splat, save and reopen the project, and check it comes back in place.
 
-### `maplibre-gl-splat` (`packages/plugins/package.json`) — private internals
+Because `maplibre-gl-splat`'s `sampleData` dropdown only writes the URL input,
+`bindSamplePresetSync` / `applySplattingSamplePlacement` in `splatting.ts`
+listens (capture phase) on the control container for clicks on
+`.splat-sample-option` buttons, looks up the preset by `option.title`, and
+populates the `Lng`/`Lat`/`Alt` (`placeholder`), `X`/`Y`/`Z` (`span` label),
+and `Scale` numeric inputs via `input` events. `tests/upstream-contracts.test.ts`
+checks those selectors and listeners against the published bundle; if a bump
+adds native per-sample placement to `sampleData`, drop the DOM sync.
 
-`packages/plugins/src/plugins/components/splatting.ts` reaches into
-`GaussianSplatControl`'s private fields, which the compiler cannot check:
+### `maplibre-gl-geo-editor` — edit mode names
 
-- `reserveSplattingIds` replaces the `_layerCounter` / `_modelCounter` instance
-  fields with accessors. Upstream names each asset `splat-${this._layerCounter++}`
-  / `model-${this._modelCounter++}`, and a new control restarts at 0, so without
-  the accessors a fresh load could take a saved layer's id and overwrite it.
-  Restoring a saved layer under its own id also goes through them.
-- `recordSplattingPlacements` wraps `loadSplat` / `loadModel` on the instance and
-  reads `_splatLayers` / `_modelLayers` (per-asset longitude/latitude/altitude),
-  `_state.rotation` / `_state.scale` and `_options.defaultModelRotation`, so the
-  store layer carries the placement a restore needs. The restore turns
-  `_options.flyTo` off while it runs.
+`GEO_EDITOR_OPTIONS.editModes` in
+`packages/plugins/src/plugins/maplibre-geo-editor.ts` lists the toolbar's edit
+tools by the package's mode names, including `delete_ring` (Delete Ring, #3756,
+added in 0.12.0). The control skips a name it does not know, so a bump that
+renames or drops a mode just loses that button with no error.
+`tests/upstream-contracts.test.ts` checks the published bundle for
+`delete_ring`. If it fails, find the mode's new name in the package's
+`EditMode` type and update both the list and that test's pattern, or drop
+both if upstream removed the mode.
 
-If upstream renames those fields or changes how it assigns ids, id reservation
-and placement restore stop working without an error.
-`tests/splatting-restore.test.ts` drives a fake with the same shape, so it will
-not catch that; `tests/upstream-contracts.test.ts` builds a real control and
-checks each field and the `splat-${counter}` / `model-${counter}` naming and
-placement recording in `loadSplat` / `loadModel`.
-Better still, upstream an id option and a per-asset placement getter and delete
-the patching.
+The package declares a Geoman peer range (`>=0.9.1 <0.10.0` through 0.12.0)
+that excludes the Geoman 0.10 this repo installs, so a fresh `npm install` of
+a new version stops on ERESOLVE. Until upstream widens the range, take the new
+entry's `version`, `resolved`, `integrity`, `dependencies` and
+`peerDependencies` from `npm view maplibre-gl-geo-editor@<version> --json`,
+edit them into `package-lock.json`, and check with `npm ci`.
 
-### `@geoman-io/maplibre-geoman-free` (`packages/plugins/package.json`) — change-mode internals
+### `@geoman-io/maplibre-geoman-free` (`packages/plugins/package.json`) — change-mode and shape-marker internals
 
 Geoman's change mode removes a vertex on right-click, but only for LineString,
-Polygon and MultiPolygon. `installMultiLineVertexRemoval` in
+Polygon and MultiPolygon. `installGeomanActionPatches` in
 `packages/plugins/src/plugins/maplibre-geo-editor.ts` adds MultiLineString
 (discussion #2750). It hooks `geoman.actionInstances` and wraps the
 `edit__change` action's `cutVertex`, reading the `featureData` / `markerData`
@@ -492,6 +649,22 @@ checks the hook points in both nested copies' `dist/maplibre-geoman.es.js`
 (text only: Geoman cannot be built without a live map). On a bump, still
 right-click a MultiLineString vertex in Edit mode. If upstream adds MultiLineString support, delete the
 wrapper.
+
+The same hook fixes edge-marker placement (#3382). Geoman's shape-markers
+helper (`helper__shape_markers`) puts each edge's "add a vertex" marker at
+`getSegmentMiddlePosition`, which unprojects the midpoint of the two ends'
+screen positions once, at the camera an edit starts with. On a zoomed-out
+globe that strews the markers away from their edges. The hook overrides
+`getSegmentMiddlePosition` on the helper instance with
+`mercatorSegmentMidpoint` (`geo-editor-geometry.ts`) and must return
+`{ coordinate, path }` with the path built as Geoman builds it (the start's
+path ending in `-1`), since `insertVertex` splices at the edge end's path. The
+helper has to be registered before `startAction()` builds the markers, or the
+first set keeps Geoman's placement. `tests/upstream-contracts.test.ts` checks
+these hook points too. On a bump, still open Edit geometry on a world layer
+(the countries Parquet sample) zoomed out on the globe, zoom in, and check the
+small midpoint markers sit on their edges. If upstream computes the midpoint
+from coordinates, delete the override.
 
 ### `@carbonplan/zarr-layer` — private `minZoom`
 
@@ -514,7 +687,7 @@ bump, check whether the Zarr control now forwards `minzoom` so the write can go.
 relies on two things zarr-cesium does not export as API:
 
 - `ZarrLayerProvider` only honours named matplotlib colormaps (its documented
-  `colorScale` option is not forwarded in 0.3.3), so GeoLibre writes the layer's
+  `colorScale` option is still not forwarded in 0.4.4), so GeoLibre writes the layer's
   ramp to the provider's private `source.colorScale.colors` and calls
   `source.updateColormapTexture()`. If those move, the globe draws the default
   ramp and logs one warning.
@@ -529,31 +702,48 @@ imports the `cesium` wrapper, which `apps/geolibre-desktop/vite.config.ts`
 aliases to `@cesium/engine`: keep that alias if a bump adds more `cesium`
 imports, or the globe loads a second engine.
 
-### `maplibre-gl-planetary-computer` (`packages/plugins/package.json`) — private STAC client
+### `maplibre-gl-planetary-computer` (`packages/plugins/package.json`): client, restore, and sync contract
 
-The Planetary Computer STAC API sends no CORS headers on `GET /collections` and
-rejects the preflight a JSON `POST /search` needs, so the library's own
-`STACClient` fails with "Failed to fetch" in the browser and the Tauri webview.
-`packages/plugins/src/plugins/planetary-computer-stac.ts` subclasses it: search
-goes out as a `GET /search`, and the collection list falls back to the bundled
-`planetary-computer-collections.json` when the live one cannot be read. The
-subclass reuses the private `fetch` / `abortController` fields, and
-`maplibre-planetary-computer.ts` swaps it into the control's private
-`_stacClient` field before the control is added (collections load in `onAdd`).
+GeoLibre drives this library through its public API only (0.5.0 and later):
+`maplibre-planetary-computer.ts` hands the control a `STACClient` built from
+`planetaryComputerStacClientOptions()` (`planetary-computer-stac.ts`), restores
+saved layers with `addItemLayer` / `addMosaicLayer` and their `id` option, and
+adds its own buttons through `customActions` (`planetary-computer-actions.ts`).
+Nothing reaches into a private field anymore, but four behaviors are still
+relied on without a type to enforce them:
 
-If upstream renames those fields, loads collections in its constructor, or adds
-new POST requests, the panel breaks again without a compiler error.
-`tests/upstream-contracts.test.ts` checks the real client and control for the
-private fields, that the constructor loads nothing, and that every non-search
-read is a GET. Run it and `tests/planetary-computer-stac.test.ts` on a bump. Regenerate the bundled list with
-`node scripts/gen-planetary-computer-collections.mjs` to pick up new
-collections. Better still, upstream a GET search and a client/fetch option and
-delete the swap.
+- **Search is a `GET /search`.** The Planetary Computer API has rejected the
+  CORS preflight a JSON `POST /search` needs, so a POST fails with "Failed to
+  fetch" in the browser and the Tauri webview. GET is the library default; if
+  that default changes, every search in the panel and the AI Assistant breaks.
+- **The collection list falls back to the bundled snapshot.**
+  `planetary-computer-collections.json` is used when the live `/collections`
+  request cannot be read. `.github/workflows/refresh-planetary-computer-collections.yml`
+  regenerates it monthly and opens a pull request; run
+  `npm run gen:planetary-computer-collections` to refresh it by hand, then format
+  the file (`npx oxfmt --write packages/plugins/src/plugins/planetary-computer-collections.json`,
+  or let the pre-commit hook do it): the script writes it minified, and the
+  committed copy is the formatted output.
+- **`updateLayer` stores `visible` and `opacity` verbatim** before emitting
+  `layer:update`. The store-to-control and control-to-store sync both compare
+  with `===`; a library that rounded or coerced the values would make toggling
+  visibility or opacity in the Layers panel loop forever.
+- **`addMosaicLayer` with `mosaicId` adds the layer synchronously.** The restore
+  path registers the mosaic's search itself, then adds the layer while the store
+  sync is suspended. If the add became asynchronous, its `layer:add` event would
+  fire unsuspended and drop the saved layers not yet restored.
+
+`tests/upstream-contracts.test.ts` checks all four against the installed
+package, and `tests/planetary-computer-stac.test.ts` runs the real client with
+GeoLibre's options. Run both on a bump. The render presets live upstream too:
+the Python API and the MCP server name them in docstrings
+(`python/src/geolibre/mcp/server.py`, `skills/geolibre/references/mcp-tools.md`),
+so update those lists when a preset is added or renamed.
 
 ### `maplibre-gl-raster` — stretch and gamma curves
 
-`buildContinuousColormapRgba`
-(`packages/plugins/src/plugins/raster-symbology.ts`) mirrors the render
+`buildContinuousColormapRgba` (through `invertRasterAdjustments`,
+`packages/plugins/src/plugins/raster-symbology.ts`) mirrors the render
 pipeline's value adjustments **by hand**, inverted. Value-range opacity paints
 its alpha into the injected 256-wide colormap texture, so it has to map a
 texture column back to a data value — and the renderer samples that texture
@@ -567,17 +757,33 @@ the stretch:
 - `log` stretch — renderer `log(1 + 99x) / log(1 + 99)`, mirror
   `(100^t - 1) / 99`
 
-None of it is exported: the curves live in the package's `pushAdjustments` /
-shader modules, and the strength constant (99) is a hard-coded prop. If
-upstream reorders the pipeline, changes a curve, or retunes the log strength,
-nothing fails to build — opacity thresholds just drift off the values the user
-typed, and only under a non-default stretch or gamma. On a bump, re-read that
-package's `pushAdjustments` for the forward curves and their order (its own
-`inverseStretch` helper, used for the histogram ticks, is a second copy of the
-two stretch inverses above) and run `tests/raster-symbology.test.ts`.
-`tests/upstream-contracts.test.ts` reads `pushAdjustments` and the three shader
-curves out of the published chunk and fails if the order, a curve or the
-strength changes.
+The package exports the same curves as `applyAdjustments` /
+`invertAdjustments` (0.15.0 and later), but importing them here would put the
+whole ~0.35 MB raster chunk on the startup path, so `invertRasterAdjustments`
+in `raster-symbology.ts` stays a hand-kept copy.
+`tests/upstream-contracts.test.ts` compares it numerically with the exported
+`invertAdjustments` for every stretch and a range of gammas, so a reordered
+pipeline, a changed curve or a retuned log strength fails
+`npm run test:frontend`. Run `tests/raster-symbology.test.ts` too.
+
+### `maplibre-gl-raster`: pixel inspector click filter
+
+`packages/plugins/src/plugins/maplibre-raster.ts` passes
+`rasterInspectorClickFilter` to the control's public `setInspectorClickFilter`
+(0.15.0 and later), so the pixel inspector ignores a click that a drawing map
+tool (Measure, the Geo Editor) has claimed (#3237). Upstream's contract is that
+the filter returns `true` to inspect a click and `false` to ignore it;
+`tests/upstream-contracts.test.ts` pins the GeoLibre side against a claimed and
+an unclaimed click.
+
+### `maplibre-gl-raster` — rasters stay out of the depth buffer
+
+The package draws deck.gl rasters with `depthWriteEnabled: false`. Each grid
+gets different mesh triangles, so with depth writes on, a raster under another
+one on a different grid punches stable holes in it (#3285). Nothing errors, so
+`tests/upstream-contracts.test.ts` checks the published bundle for the flag. If
+that test fails, confirm the new version still keeps rasters from fighting
+before changing it.
 
 ### `maplibre-gl-raster` — checked by the compiler
 
@@ -607,6 +813,18 @@ imports that way.
 the package export, so a colormap added or renamed upstream fails
 `npm run test:frontend`. Regenerate the copy from the package when it does.
 
+### `cog-tiler-wasm` — read ceiling for overview-less rasters
+
+`TILER_WINDOW_SAMPLES` in `packages/plugins/src/plugins/overviewless-raster.ts`
+copies the tiler's unexported `MAX_WINDOW_SAMPLES` (`1 << 24`), the largest
+source read it will make for one tile. A tiled GeoTIFF with no overviews that
+needs more than that at its full extent draws nothing zoomed out, and the
+raster plugin uses the copy to decide when to tell the user so (and offer a COG
+conversion). If upstream raises or lowers the ceiling, the notice fires for the
+wrong rasters; nothing errors. `tests/upstream-contracts.test.ts` checks the
+installed `cog-tiler.js` for the constant. When it fails, update the copy and
+re-check that a raster just over the new ceiling still stays blank zoomed out.
+
 ### Datum shifts (`geotiff-geokeys-to-proj4`, `cog-tiler-wasm`, `maplibre-gl-raster`)
 
 The EPSG tables in `geotiff-geokeys-to-proj4` leave the datum shift
@@ -632,11 +850,23 @@ change here. On a bump of any of the three packages, run
 `tests/datum-shift.test.ts`; it checks the British National Grid against a
 PROJ-computed point. Every entry in the table was checked against PROJ's best
 transformation for that code (within 2 m; 15 m for the NAD27 mean). Re-check
-any entry you add the same way.
+any entry you add the same way. S-JTSK (EPSG:4156, 5514) spans Czechia and
+Slovakia, which have different 1 m operations, and a proj4 definition holds one
+shift: it uses Czechia's EPSG:5239, which is within 3 m of Slovakia's EPSG:4836
+at the Slovak points checked (Bratislava, Zilina, Kosice, Humenne; the test
+asserts Kosice).
+
+One definition is replaced whole, not only shifted: EPSG:31300 (Belge Lambert
+72) uses Lambert Conic Conformal (2SP Belgium), which proj4 lacks and the tables
+give as a plain LCC 2SP, about 745 m off. `REPLACED` in `datum-shift.ts` gives it
+the parameters of EPSG:31370, the same grid as a plain LCC 2SP. PROJ has the same
+gap (it uses the plain LCC 2SP formulas for that method), so check it against the
+worked example in EPSG Guidance Note 7-2, not against PROJ, as the test does. If
+a bump of `geotiff-geokeys-to-proj4` fixes the code, drop the entry.
 
 ### `tauri-plugin-persisted-scope` — private on-disk format
 
-`PersistedScopeState` (`apps/geolibre-desktop/src-tauri/src/lib.rs`) mirrors the
+`PersistedScopeState` (`apps/geolibre-desktop/src-tauri/src/image_scope.rs`) mirrors the
 plugin's private bincode `Scope` structure so GeoLibre can remove legacy
 per-photo grants before the plugin synchronously replays them at startup. On a
 `tauri-plugin-persisted-scope` bump, compare the upstream struct's field order
@@ -815,6 +1045,27 @@ manual check, not a Dependabot event:
   the `geolibre-arcgis-sdk` service-worker rule in `vite.config.ts`. The
   version is in every URL, so a bump mints new cache entries.
 
+### JAXA Earth API for JavaScript — loaded from JAXA's server
+
+The JAXA Earth plugin draws its tiles with JAXA's "JAXA Earth API for
+JavaScript", which is not published to npm.
+`packages/plugins/src/plugins/jaxa-earth-api.ts` fetches the release named by
+`JAXA_EARTH_API_VERSION` from `data.earth.jaxa.jp`, refuses it unless its
+SHA-256 equals `JAXA_EARTH_MODULE_SHA256`, and imports it from a `blob:` URL.
+The module has no imports of its own, so no CSP change is needed (`blob:` is in
+`script-src` and the fetch runs under `connect-src`). The surface it uses
+(`ImageCollection`, `TileGenerator`, `image.ColorMap`, `Resampling`) is typed
+by hand, so the compiler does not check it against JAXA's `jaxa.earth.esm.d.ts`.
+
+The checksum is the only trust boundary: once imported, the module runs with
+the app's full privileges, including the Tauri IPC bridge on desktop. To move to
+a new release, bump the version, compute the checksum from the exact bytes JAXA
+serves (`curl -s <module url> | sha256sum`), review the module and the
+new `.d.ts` diff against the members above before committing the hash, and add a
+dataset from the panel in a browser. If JAXA republishes the
+pinned file in place, every JAXA layer fails with a "module changed" error
+until the checksum is updated.
+
 ### Desktop CSP `script-src` allowlist
 
 The desktop CSP (`apps/geolibre-desktop/src-tauri/tauri.conf.json`) does not
@@ -894,6 +1145,27 @@ placeholder style landed in `index.html`). `"dangerousDisableAssetCspModificatio
 behaved; `script-src` still gets Tauri's nonces and hashes.
 `tests/tauri-csp.test.ts` fails if the exemption is dropped or widened.
 
+### `yjs` (`packages/collab-core/package.json`) — private document internals
+
+The collaboration relay core (`packages/collab-core/src/crdt-relay.ts`) and
+document model (`crdt.ts`) read a few Yjs internals that are not public API,
+checked against yjs 13.6.33:
+
+- `doc.store.pendingStructs` / `doc.store.pendingDs`: `RelayDoc.receive`
+  drops updates whose dependencies never arrived. Covered by "drops updates
+  whose dependencies never arrived" in `tests/collab-crdt-relay.test.ts`.
+- `type._item.parent` / `_item.parentSub`: `touchedLayers` finds which layer a
+  change landed under for the layer-lock check. Covered by the lock tests in
+  `tests/collab-crdt-relay.test.ts` and `workers/collab-node/test/crdt.test.ts`.
+- `doc._transaction`: `ProjectDoc.write` detects a caller's open transaction.
+  Covered by "writes correctly inside a caller's transaction" in
+  `tests/collab-crdt.test.ts`.
+- lib0 decodes an object key `__proto__` by assignment; `safeJson` in
+  `crdt.ts` rebuilds such values. Covered by the `__proto__` tests there.
+
+After a Yjs bump, run those suites (`npm run test:frontend` and
+`npm test -w geolibre-collab-node`).
+
 ### `httpx` (`backend/geolibre_server_api/pyproject.toml`) — private transport pool
 
 The projects server's protection against identity-provider requests to internal
@@ -907,6 +1179,23 @@ through it, the guard is bypassed with no error. After a bump, check that
 run `python -m pytest backend/geolibre_server_api/tests/test_egress.py`
 (`test_identity_provider_client_refuses_loopback` makes a real connection
 through the transport).
+
+### Managed `uv` pin (sidecar runtimes and desktop sidecar bootstrap)
+
+When uv is neither configured (`GEOLIBRE_UV`) nor on `PATH`, both the sidecar
+(`backend/geolibre_server/geolibre_server/app/runtime.py`) and the desktop app
+(`apps/geolibre-desktop/src-tauri/src/uv_bootstrap.rs`) download a pinned uv
+release archive and verify its SHA-256 before extracting it. `UV_VERSION` and
+`UV_RELEASE_SHA256` in `runtime.py` are the source of truth; the Rust constants
+mirror them and `backend/geolibre_server/tests/test_runtime_uv_bootstrap.py`
+fails when they differ. To bump uv, take each digest from the release's official
+`<archive>.sha256` asset
+(`https://github.com/astral-sh/uv/releases/download/<version>/<archive>.sha256`),
+never from a local download, and update both files in the same PR.
+
+For a sidecar archive mirror, set `GEOLIBRE_UV_DOWNLOAD_BASE_URL` with the layout
+`<base>/<version>/<archive>`. The former `GEOLIBRE_UV_INSTALL_BASE_URL` setting
+is ignored with a warning because remote installer scripts are no longer used.
 
 ## Shared dependency ranges
 
@@ -995,14 +1284,46 @@ would silently do nothing. Keep `docs/user-guide/layers.md` and
 for") in step with that gate; build the test's mocks the way the real controls
 build their metadata, or they pass on shapes that never occur.
 
+## CDN cache browser tests
+
+`e2e/pyodide-cache.spec.ts` runs against the production service worker and
+requires HTTPS access to `cdn.jsdelivr.net`. It loads the pinned Pyodide
+runtime script and its npm CDN copy used to create a real opaque response.
+Run it with `npm exec playwright -- test e2e/pyodide-cache.spec.ts --project=features`.
+The dev server has no service worker, and offline-only runners cannot execute
+this network-bound regression. Keep real browser CORS and Cache Storage
+semantics in the test rather than replacing responses with route mocks.
+
 ## Coverage floors
 
 The `:coverage` test variants run the same suites and print a coverage summary;
 CI runs them so every build reports coverage. They are **gated on a floor**:
-`test:frontend:coverage` fails below 78% lines / 78% branches / 63% functions, and
-`test:backend:coverage` fails below 55% (`--cov-fail-under`). The floors sit a few
-points under the current numbers as a **ratchet** — regressions fail CI, and when
-coverage rises comfortably above a floor, raise the floor to lock in the gain.
+`test:frontend:coverage` fails below 78% lines / 78% branches / 63% functions.
+The three Python suites are gated with pytest-cov:
+
+| Suite | Command | Floor | Where the floor lives | CI |
+| --- | --- | --- | --- | --- |
+| Sidecar (`backend/geolibre_server`) | `npm run test:backend:coverage` | 76% | `--cov-fail-under` in the root `package.json` | `ci.yml` "Backend tests" (`ci:backend`) |
+| Projects and identity server (`backend/geolibre_server_api`) | `npm run test:server-api:coverage` | 87% | `--cov-fail-under` in the root `package.json` | `ci.yml` "Backend tests" (`ci:backend`) |
+| Python package (`python/`) | `npm run test:python:coverage` | 88% | `fail_under` in `python/pyproject.toml` | `publish-python.yml` "Test Python package" |
+
+The Python package's floor sits in its own `pyproject.toml` rather than in
+`package.json` because `publish-python.yml` only runs for changes under
+`python/` (and the app sources it bundles), so a floor kept in `package.json`
+could change without that workflow running.
+
+The floors sit a few points under the current numbers as a **ratchet**:
+regressions fail CI, and when coverage rises comfortably above a floor, raise
+the floor to lock in the gain. Measure in the environment CI installs (the
+backend `test` extras, or the package list in `publish-python.yml`), since a
+suite whose optional dependencies are missing skips tests and reports less.
+
+Most of the sidecar's raster, conversion, OBIA and point cloud workers run as
+subprocesses in production, where coverage cannot see them. Their tests call
+each worker's `main()` in-process instead (`_run_worker` in
+`tests/test_workers_and_job_manager.py`, and `test_raster_workers_in_process.py`
+/ `test_workers_in_process.py`), which is what lets the floor count them; test a
+new worker the same way.
 
 The frontend report only counts files a test actually imports, so a module with no
 test does not appear at all rather than as 0%. That is the part that bites:
@@ -1029,8 +1350,9 @@ exported and covered by `tests/coverage-check.test.ts` — change the retry poli
 there, not by loosening a floor. If the retry starts firing regularly, fix the
 measurement instead of widening the mitigation.
 
-The backend coverage run (and `npm run ci`, which calls the `:coverage` variants)
-needs `pytest-cov` from the backend `dev` extra. Install the **`test`** extra to
+The backend coverage runs (and `npm run ci`, which calls the `:coverage` variants)
+need `pytest-cov`, from the sidecar's `dev` extra and the identity server's
+`test` extra. Install the **`test`** extra to
 run the _full_ backend suite — without the optional engines
 (geopandas/rasterio/sedona/httpx) the vector/raster/SQL/ML tests skip themselves
 and CI is green but hollow: `pip install -e "backend/geolibre_server[test]"`.
@@ -1075,16 +1397,42 @@ not a count of untested code.
 
 ## Lint warning ratchet
 
-`npm run lint` passes `--max-warnings` (in the root `package.json`) set to the
-current warning count, so lint warnings work like the coverage floors: the
-count can only go down. The warnings come from `react-hooks/exhaustive-deps`,
+`npm run lint` runs two sequential passes, each with its own warning ratchet
+in the root `package.json`: `lint:syntax` allows 79 ESLint warnings and
+`lint:typed` allows 35 floating-promise warnings. Their combined budget remains
+114; fixing one kind cannot make room for a new warning of the other kind.
+The warnings come from `react-hooks/exhaustive-deps`,
 `@typescript-eslint/no-explicit-any`, the type-aware
-`@typescript-eslint/no-floating-promises` (app, package and worker `src/`
+`typescript/no-floating-promises` (desktop app, package and worker `src/`
 only, checked against each file's nearest `tsconfig.json`), and
 `local/no-physical-tailwind` (`eslint-rules/no-physical-tailwind.mjs`, the
 right-to-left rule from [Internationalization](i18n.md#right-to-left-languages)),
 and two `eslint-plugin-jsx-a11y` rules (`control-has-associated-label`,
 `no-static-element-interactions`) on app and package `.tsx`.
+
+ESLint retains the syntax, accessibility, React, and local architecture rules.
+The semantic pass uses pinned Oxlint and `oxlint-tsgolint` versions through
+`scripts/lint-typed.mjs` and `.oxlintrc.json`. It does not load every workspace's
+TypeScript program into ESLint's process. Native compiler/configuration errors
+fail the command. Source roots deliberately exclude vendored Tauri projects;
+the MCP App is outside the existing typed-rule scope. Full type checking still
+runs separately in CI.
+
+A local comparison on 2026-11-24 used the original ESLint configuration and
+the new complete command sequentially on the same source snapshot (Linux,
+16 available CPUs, Node 26.10.0, one run each):
+
+| Lint command | Wall time | Largest child peak RSS |
+| --- | ---: | ---: |
+| Original type-aware ESLint | 95.79 s | 9.58 GiB |
+| Syntax ESLint + typed Oxlint | 52.28 s | 2.12 GiB |
+
+All 114 diagnostic locations and rules matched. The baseline used a 16 GiB
+Node heap limit; the new command used the default heap. RSS was measured with
+`resource.getrusage`/`wait4` and describes the largest child process, not
+aggregate process-tree memory. These are single local measurements, not CI
+performance guarantees. Pinned native backend upgrades still need semantic
+fixtures and comparison against the existing diagnostics.
 
 `eslint-plugin-jsx-a11y` 6.10 declares ESLint up to 9 as a peer. It runs under
 ESLint 10, and the `overrides` entry for it in the root `package.json` points its
@@ -1098,8 +1446,21 @@ loudly; pin ESLint or disable the two rules rather than reaching for
   rejection. For a class that must stay physical (a map-anchored overlay, say),
   add `// eslint-disable-next-line local/no-physical-tailwind -- <why>`. Do
   not raise the limit.
-- **A PR fixes warnings:** lower the limit to the new total that ESLint prints,
-  in the same PR, so the gain is kept.
+- **A PR fixes warnings:** lower the corresponding syntax or typed limit to
+  its new count in the same PR, so the gain is kept.
+- **A disable directive goes stale:** ESLint reports an `eslint-disable`
+  comment that no longer suppresses anything as an **error**
+  (`reportUnusedDisableDirectives`), so the ratchet cannot be dodged by a
+  leftover directive hiding a future warning on that line. Delete it
+  (`eslint --fix` removes it, but leaves a blank line and any `--` reason that
+  wrapped onto the next line, so tidy those up). In JSX children a directive
+  has to be a `{/* eslint-disable-next-line ... */}` expression comment.
+  Typed exceptions use `// oxlint-disable-next-line typescript/no-floating-promises -- <why>`.
+  The typed runner reports stale Oxlint directives as errors even below its
+  warning budget. It leaves unused `eslint-disable` diagnostics to ESLint,
+  because the typed pass does not run the rules those comments suppress.
+  Do not use an ESLint directive for the migrated promise rule: ESLint's
+  unused-directive check rejects it.
 - **A PR turns on a new rule:** the one time the limit goes up. Raise it by
   exactly the new rule's count on the code as it is, say so in the PR, and fix
   those warnings over time like the rest.
@@ -1152,7 +1513,7 @@ output.
 `npm run build` fails when the JS the app entry imports statically (what
 `index.html` modulepreloads before the shell mounts) grows past either budget
 in `apps/geolibre-desktop/boot-budget.json`, or when it contains Cesium. The
-check is `bootBundleBudgetPlugin` in `apps/geolibre-desktop/vite.config.ts`.
+check is `bootBundleBudgetPlugin` in `apps/geolibre-desktop/vite-chunking.ts`.
 
 | Budget      | Limit                     | Measured when set |
 | ----------- | ------------------------- | ----------------- |
@@ -1260,7 +1621,8 @@ them, so nothing else would notice that drift.
 `backend/geolibre_server/uv.lock` **is committed** (the root `.gitignore` ignores
 `uv.lock` everywhere else and negates it for this one path). That project is
 bundled into the desktop installers and launched with
-`uv run --frozen --project <resource dir>` from `src-tauri/src/lib.rs` — a
+`uv run --frozen --project <resource dir>` from `src-tauri/src/sidecar.rs` and
+`jupyter.rs` — a
 directory the user cannot write (`C:\Program Files\…`,
 `/usr/lib/GeoLibre Desktop/…`). Ship it lockless and uv resolves, then tries to
 _write_ `uv.lock` there, fails with "Permission denied" and exits 2 — which reaches
@@ -1270,6 +1632,17 @@ cause invisible.
 So: any edit to that `pyproject.toml`'s dependencies must land with a refreshed
 lock (`uv lock --project backend/geolibre_server`). CI's "Check the bundled sidecar
 lockfile is in sync" step (`uv lock --check`) fails if they drift.
+
+The launch also passes `--python 3.12` (`SIDECAR_PYTHON_VERSION`), the default
+version of the Whitebox and conversion runtimes and the one CI tests. Without it uv
+picks the newest Python available, and `--frozen` then fails outright if a locked
+package has no compatible wheel or usable source distribution for it
+(`psycopg-binary` on 3.15 did). Moving the pin rebuilds users'
+`sidecar-server` and `jupyter-server` environments, dropping anything they
+`%pip install`ed, and that first launch needs network access unless the
+interpreter and packages are already present, so mention it in the release notes
+and check the lock has wheels for the new version on every
+platform first.
 
 ## Credentials must never reach a redistributable build
 
@@ -1365,6 +1738,12 @@ output when a build actually runs. Rebuild, or delete the stale directory.
 
 ## Generated files and cross-file sync
 
+- **The network endpoints page.** [`network-endpoints.md`](network-endpoints.md)
+  lists every external host the app contacts, by hand. A change that adds one
+  (a basemap, plugin, relay route in `workers/tiles`, CDN asset, or default
+  service), including a `maplibre-gl-*` bump that brings a new host, updates
+  that page in the same PR and marks the host default or opt-in.
+
 - **Native PostGIS tile concurrency.** `MAX_TILES_IN_FLIGHT` in
   `apps/geolibre-desktop/src/lib/postgis-tiles-url.ts` caps tile requests per
   connection at the Rust pool size, `POOL_SIZE` in
@@ -1385,8 +1764,8 @@ output when a build actually runs. Rebuild, or delete the stale directory.
   [`user-guide/plugins.md`](user-guide/plugins.md) (between the
   `<!-- plugin-reference:start/end -->` markers) is generated by
   `scripts/gen-plugin-reference.mjs`. It reads the plugin list and order from
-  `BUILT_IN_PLUGINS` in `usePlugins.ts`, each plugin's `id` and `name` from its
-  definition in `packages/plugins/src`, the display name from `en.json`'s
+  `BUILT_IN_PLUGIN_METADATA` in `packages/plugins/src/builtin-plugin-metadata.ts`,
+  including each plugin's `id` and `name`, the display name from `en.json`'s
   `toolbar.plugin`, the menu location from `PluginsMenu.tsx` and the
   `WEB_SERVICE_PLUGIN_IDS`/`DGGS_PLUGIN_IDS` groups, and the `?plugin=` link
   name from the `plugin-deep-link.ts` rules. Only the one-line description (and

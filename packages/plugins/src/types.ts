@@ -52,6 +52,39 @@ export interface GeoLibreMinimapOptions {
   width?: number;
   /** Height in pixels. Must be positive. Default 180. */
   height?: number;
+  /** Open as its on-map button only, with the overview hidden. Default false. */
+  collapsed?: boolean;
+}
+
+/** Distance units the host's Measure panel can report. */
+export type GeoLibreMeasureDistanceUnit =
+  | "meters"
+  | "kilometers"
+  | "miles"
+  | "feet"
+  | "yards"
+  | "nautical-miles";
+
+/** Area units the host's Measure panel can report. */
+export type GeoLibreMeasureAreaUnit =
+  | "square-meters"
+  | "square-kilometers"
+  | "square-miles"
+  | "hectares"
+  | "acres"
+  | "square-feet";
+
+/** Options for the host's Measure panel. */
+export interface GeoLibreMeasureOptions {
+  /**
+   * Open as its on-map ruler button only, with the panel closed and the tool
+   * idle until the viewer clicks it. Default false.
+   */
+  collapsed?: boolean;
+  /** Unit for distances. Default `"kilometers"`. */
+  distanceUnit?: GeoLibreMeasureDistanceUnit;
+  /** Unit for areas. Default `"square-kilometers"`. */
+  areaUnit?: GeoLibreMeasureAreaUnit;
 }
 
 export type GeoLibreBuiltInMapControl =
@@ -355,6 +388,26 @@ export interface GeoLibreCogLayerOptions {
 }
 
 /**
+ * Options for {@link GeoLibreAppAPI.addPointCloudLayer}: a LAS/LAZ/COPC file or
+ * an EPT dataset rendered by the host's own LiDAR layer.
+ */
+export interface GeoLibrePointCloudLayerOptions {
+  /**
+   * Name shown in the Layers panel. Defaults to the file name in the URL, or to
+   * {@link fileName} for a `File` or bytes.
+   */
+  name?: string;
+  /**
+   * File name the loader sees for a `File` or bytes source; its extension picks
+   * the loader (`.las`, `.laz`, and `.copc.laz`, which streams by octree node).
+   * Required for bytes. Defaults to the `File`'s own name. Ignored for a URL.
+   */
+  fileName?: string;
+  /** Fly the map to the point cloud once it loads (default `true`). */
+  zoomTo?: boolean;
+}
+
+/**
  * Options for {@link GeoLibreAppAPI.addZarrLayer}: a Zarr store rendered by the
  * host's own `@carbonplan/zarr-layer` instance, mirrored into the Layers panel.
  *
@@ -626,6 +679,14 @@ export interface GeoLibreRemoteDownloadResult {
   data: ArrayBuffer | null;
 }
 
+/** What {@link GeoLibreAppAPI.writeFileToFolder} resolves with. */
+export interface GeoLibreWriteFileResult {
+  /** Where the file landed on disk. */
+  path: string;
+  /** Size of the written file in bytes. */
+  size: number;
+}
+
 /** Where `app.credentials` keeps values: the OS credential store on desktop, localStorage elsewhere. */
 export type GeoLibreCredentialLocation = "keychain" | "browser";
 
@@ -689,12 +750,17 @@ export interface GeoLibreAppAPI {
   getLayerFeatures?: (layerId: string) => Feature<Geometry | null>[];
   /**
    * Apply a style written in another format to a layer, like the Layers
-   * panel's "Import style": an OGC SLD, a QGIS QML or a Mapbox GL style JSON,
-   * detected from the content. The style is merged over the layer's current
-   * one and saved with the project. Only GeoJSON and vector-tile layers take a
-   * style, as in the Layers panel; any other layer is left untouched with
-   * `reason: "unsupported-layer"`. Accepts any such layer id, not only the
-   * plugin's own; throws for an unknown id.
+   * panel's "Import style": an OGC SLD, a QGIS QML, an ArcGIS Pro layer file
+   * (`.lyrx`) or a Mapbox GL style JSON, detected from the content. The style
+   * is merged over the layer's current one and saved with the project; a
+   * `.lyrx` symbol is a whole symbol, so it also switches off the layer's
+   * dash, blur, line decorations, fill pattern, inverted fill, icon marker,
+   * heat map or cluster renderer and proportional sizing, and resets outline
+   * transparency, widths and circle radius to GeoLibre's defaults where the
+   * file does not set them (see `docs/plugin-api.md`). Only
+   * GeoJSON and vector-tile layers take a style, as in the Layers panel; any
+   * other layer is left untouched with `reason: "unsupported-layer"`. Accepts
+   * any such layer id, not only the plugin's own; throws for an unknown id.
    *
    * Lets a plugin that adds features from a web service dress them as the
    * service does, e.g. with the SLD a GeoServer returns for WMS `GetStyles`.
@@ -797,6 +863,19 @@ export interface GeoLibreAppAPI {
    * forward-compatibility, so call it with optional chaining.
    */
   setLayerRequestHeaders?: (layerId: string, headers: Record<string, string> | null) => boolean;
+  /**
+   * Send headers with every tile and TileJSON request whose URL starts with
+   * `urlPrefix`, replacing those set for that prefix before; `null` stops
+   * sending them. For a source the plugin adds to the map itself with
+   * {@link getMap} and does not mirror into the layer store, which has no
+   * layer for {@link setLayerRequestHeaders} to name. `urlPrefix` needs a
+   * fixed host and the start of a path (a tile template is cut at its first
+   * `{`). Headers are held in memory and never saved; they stay until the
+   * plugin clears them, so clear them in `deactivate`. Only MapLibre maps send
+   * them. Throws on an unscoped prefix or an invalid header. Typed optional
+   * for forward-compatibility, so call it with optional chaining.
+   */
+  setUrlRequestHeaders?: (urlPrefix: string, headers: Record<string, string> | null) => void;
   /**
    * Add a native WMS raster layer and return its layer id. The host builds the
    * GetMap tile URL from {@link GeoLibreWmsLayerOptions.url} and
@@ -940,6 +1019,28 @@ export interface GeoLibreAppAPI {
   onLayersChanged?: (callback: (layerIds: string[]) => void) => () => void;
   fetchArrayBuffer?: (url: string) => Promise<ArrayBuffer>;
   /**
+   * Turn a data URL into one a plain HTTP reader (`fetch`, an `<img>`, a
+   * loader) can read, the way GeoLibre's own layers do:
+   *
+   * - an `s3://` (or S3 HTTPS) URL in a bucket a configured S3 connection
+   *   covers resolves to a **presigned** HTTPS URL, signed with that
+   *   connection's credentials (access keys; on desktop also AWS profiles
+   *   including SSO, the environment, and instance roles);
+   * - any other `s3://` URL resolves to its public HTTPS object URL (a key
+   *   with a `.` or `..` segment rejects: no URL can address it);
+   * - every other URL is returned unchanged (surrounding whitespace trimmed).
+   *
+   * Credentials never reach the plugin, only the signed URL. Signed URLs
+   * expire (in at most 12 hours, sooner with temporary credentials), so resolve
+   * again when you need the URL rather than storing it, and never persist one:
+   * save the `s3://` URL instead. Rejects when the bucket is covered but its
+   * credentials cannot be resolved (an expired SSO session, say), or `signal`
+   * aborts.
+   *
+   * Typed optional for forward-compatibility, so call it with optional chaining.
+   */
+  resolveReadableUrl?: (url: string, signal?: AbortSignal) => Promise<string>;
+  /**
    * A `fetch` that runs through the desktop app's native HTTP client: any
    * method, no CORS, and a cookie jar kept for the app session. Desktop only;
    * undefined in the browser and Jupyter builds.
@@ -952,6 +1053,16 @@ export interface GeoLibreAppAPI {
    * Requests to link-local and cloud-metadata addresses are refused.
    */
   nativeFetch?: typeof globalThis.fetch;
+  /**
+   * Read the UTF-8 text of a local file allowed for this plugin by the
+   * machine-wide deployment policy (`plugins.fileAccess`). The host binds the
+   * calling plugin's id, so a plugin can only read its own allowlist.
+   *
+   * Gated on the Rust side: only literal absolute paths listed for the plugin
+   * match, path traversal and symlink escapes are rejected, reads are capped at
+   * 50 MB, and per-user policy files never grant access. Desktop only.
+   */
+  readAllowedFile?: (path: string) => Promise<string>;
   /**
    * Download a large file through the desktop app's native HTTP: no CORS, no
    * size cap, streamed to disk rather than buffered. `target: "save"` asks the
@@ -984,15 +1095,65 @@ export interface GeoLibreAppAPI {
     headers?: Record<string, string>,
   ) => void;
   /**
+   * Add a point cloud as a GeoLibre LiDAR layer, the way Add Data → LiDAR does:
+   * the host's LiDAR control renders it, it is listed in the Layers panel, and
+   * the user styles it in the LiDAR panel. A URL may be HTTP(S) or `s3://`, and
+   * point at a LAS/LAZ file, a COPC file (streamed by octree node for the
+   * view), or an EPT `ept.json`; a URL layer is saved with the project and
+   * re-streamed when it is reopened. A `File` or bytes source loads in memory
+   * and needs a `fileName` (or the `File`'s name) ending in `.las` or `.laz`.
+   *
+   * Resolves with the new layer's id, which works with {@link removeLayer} and
+   * the other layer methods. Rejects when the source is invalid, or the point
+   * cloud cannot be read (a server without CORS for this origin, say).
+   *
+   * Typed optional for forward-compatibility, so call it with optional chaining.
+   * To draw points the LiDAR layer does not model, render them yourself with
+   * {@link getMaplibreGlLidar} or {@link getDeckGL}.
+   */
+  addPointCloudLayer?: (
+    source: string | File | ArrayBuffer | Uint8Array,
+    options?: GeoLibrePointCloudLayerOptions,
+  ) => Promise<string>;
+  /**
    * Ask the user for a folder to save several downloads into, for
    * {@link downloadRemoteFile}'s `"folder"` target. Resolves null when the user
    * cancels. Desktop only.
    */
   pickDownloadFolder?: () => Promise<GeoLibreDownloadFolder | null>;
   /**
+   * Write data into a folder the user picked earlier with
+   * {@link pickDownloadFolder}.
+   *
+   * The file name is sanitized by the host and cannot leave the picked
+   * folder. If a file with the given name already exists, it is atomically
+   * replaced (supporting checkpointing and incremental updates). Desktop only.
+   *
+   * @param folderId - The opaque id from {@link pickDownloadFolder}.
+   * @param fileName - File name to write inside the folder.
+   * @param data - The file content: a string, Uint8Array, ArrayBuffer, or Blob (up to 50 MiB).
+   * @param options - `subfolder`: write into this folder inside the picked one,
+   *   made if needed. One level only; its name gets the same checks
+   *   and character encoding as `fileName`, and the returned `path` shows the
+   *   name actually used. A host without this option writes to the picked
+   *   folder itself, which the returned `path` also shows.
+   * @returns The written file's path and size.
+   */
+  writeFileToFolder?: (
+    folderId: string,
+    fileName: string,
+    data: string | Uint8Array | ArrayBuffer | Blob,
+    options?: { subfolder?: string },
+  ) => Promise<GeoLibreWriteFileResult>;
+  /**
    * Resolve a fetchable URL for an asset shipped alongside an external
    * plugin's manifest (e.g. sample data bundled in the plugin folder). The
-   * host resolves `relativePath` against the plugin's own directory. Returns
+   * host resolves `relativePath` against the plugin's own directory.
+   * `relativePath` is a raw file path, not a URL: each segment is
+   * percent-encoded, so `#`, `?`, `%` and spaces stay part of the file name
+   * and the URL names the same file {@link readPluginAsset} reads. Do not
+   * pre-encode: pass `"data/my file.json"`, not `"data/my%20file.json"`
+   * (that names a file literally called `my%20file.json`). Returns
    * null for built-in plugins, for plugins installed from the desktop
    * filesystem (which have no URL base), or when `relativePath` escapes the
    * plugin directory. `pluginId` should be the calling plugin's own id; since
@@ -1002,6 +1163,22 @@ export interface GeoLibreAppAPI {
    * since any plugin can fetch any same-origin URL directly.
    */
   resolvePluginAssetUrl?: (pluginId: string, relativePath: string) => string | null;
+  /**
+   * Read one asset file shipped inside an external plugin's own bundle, as
+   * raw bytes. For plugins installed from the desktop filesystem (a zip
+   * archive or a development directory) the host reads the file out of that
+   * bundle; for URL-installed plugins it fetches the same asset URL
+   * {@link resolvePluginAssetUrl} resolves. Resolves null when the plugin is
+   * unknown or built-in, `relativePath` is absolute or escapes the plugin's
+   * own bundle, or the asset does not exist. `pluginId` should be the calling
+   * plugin's own id; since all plugins share one JS context the host cannot
+   * verify the caller, so this is a convention rather than an enforced
+   * boundary — passing another plugin's id does read that plugin's bundle.
+   * Web-installed plugin
+   * archives currently persist only their entry and style sources, so asset
+   * reads resolve to null there.
+   */
+  readPluginAsset?: (pluginId: string, relativePath: string) => Promise<Uint8Array | null>;
   /**
    * Activate an installed plugin and optionally apply a partial project-state
    * patch after activation. Returns false when the plugin is unavailable,
@@ -1030,7 +1207,9 @@ export interface GeoLibreAppAPI {
   queryOvertureFeatures?: (query: GeoLibreOvertureQuery) => Promise<GeoLibreOvertureQueryResult>;
   /**
    * Create a named Layers-panel group, optionally assigning existing layer ids
-   * to it, and return the new group id.
+   * to it, and return the new group id. A call that names layers reuses a
+   * same-named group holding only some of those layers (or none), such as the
+   * one a reopened project restored, and returns that group's id instead.
    */
   addLayerGroup?: (name?: string, layerIds?: string[]) => string;
   /**
@@ -1061,6 +1240,14 @@ export interface GeoLibreAppAPI {
    */
   listLayerGroups?: () => GeoLibreLayerGroupSummary[];
   fitBounds?: (bounds: [number, number, number, number]) => void;
+  /**
+   * Frame a store layer's extent, as the Layers panel's zoom-to does. Returns
+   * false, without moving the camera, when the layer is missing or its extent
+   * is unknown. On the 3D globe a layer still loading (a 3D tileset or scene
+   * layer just added) is framed once it has loaded, so this can be called
+   * right after adding the layer.
+   */
+  fitLayer?: (layerId: string) => boolean;
   /**
    * The geographic extent the primary map currently shows, as
    * `[west, south, east, north]` in degrees, or `null` when no map is mounted
@@ -1098,6 +1285,15 @@ export interface GeoLibreAppAPI {
    * `style.load`. Call the returned unsubscribe function on deactivation.
    */
   onMapCrsChange?: (listener: (crs: GeoLibreMapCrs | null) => void) => () => void;
+  /**
+   * Draw the primary map in a CRS, with the checks and effects of choosing it in
+   * Settings: `id` is a preset id or `"EPSG:<code>"`, `null` the default map. The
+   * choice is a project preference, so it marks the project unsaved. Resolves to
+   * `false`, leaving the map as it is, when the value cannot be drawn or the
+   * renderer is not MapLibre. `true` means the switch has started: it rebuilds
+   * the style, and {@link onMapCrsChange} reports when it lands.
+   */
+  setMapCrs?: (id: string | null) => Promise<boolean>;
   /** Native ArcGIS view; null while another engine is active. */
   getArcgisView?: () => ReturnType<import("@geolibre/map").ArcgisEngine["getView"]>;
   /**
@@ -1214,6 +1410,27 @@ export interface GeoLibreAppAPI {
    */
   exportTextFile?: (filename: string, content: string, options?: GeoLibreFileDialogOptions) => void;
   /**
+   * Save binary content (`Blob` or `Uint8Array`) to a file chosen by the user.
+   * The host handles platform specifics (a native save dialog under Tauri, a
+   * File System Access picker or browser download on the web). Resolves to the
+   * saved file path/name, or `null` when the user cancels on desktop or in
+   * browsers with `showSaveFilePicker`. On download-fallback browsers, a
+   * cancelled `options.promptName` dialog resolves to `null`; otherwise the
+   * fallback cannot detect browser download cancellation and resolves to the
+   * file name.
+   */
+  saveBinaryFile?: (
+    filename: string,
+    data: Blob | Uint8Array,
+    options?: GeoLibreFileDialogOptions,
+  ) => Promise<string | null>;
+  /**
+   * Convert WGS84 GeoJSON features to GeoParquet and save them through the
+   * host's native or browser file dialog. `filename` is the base name without
+   * an extension. Resolves to the saved path/name, or null when cancelled.
+   */
+  exportGeoParquetFile?: (filename: string, data: FeatureCollection) => Promise<string | null>;
+  /**
    * Return a redacted, serializable snapshot of the current GeoLibre project.
    * Plugins can embed this snapshot in portable HTML viewers without copying
    * the host's layer/style serialization logic.
@@ -1237,11 +1454,13 @@ export interface GeoLibreAppAPI {
   /**
    * Open a built-in panel using the host's existing control. Idempotent; the
    * menu checkmark follows. Minimap options also update an already open map
-   * and survive basemap changes until it is closed. Controls initialize
-   * asynchronously. Optional on older hosts.
+   * and survive basemap changes until it is closed; Measure options update an
+   * already open panel. Controls initialize asynchronously. Optional on older
+   * hosts.
    */
   openControlPanel?: {
     (id: "minimap", options: GeoLibreMinimapOptions): void;
+    (id: "measure", options: GeoLibreMeasureOptions): void;
     (id: GeoLibreControlPanelId): void;
   };
   /** Close a built-in panel, as its menu toggle does. Optional on older hosts. */
@@ -1279,6 +1498,21 @@ export interface GeoLibreAppAPI {
    * forward-compatibility, so plugins should call it with optional chaining.
    */
   getMaplibreGlRaster?: () => Promise<typeof import("maplibre-gl-raster")>;
+  /**
+   * Resolve GeoLibre's own `maplibre-gl-lidar` module so an external plugin can
+   * read and draw point clouds through the host's instance instead of bundling
+   * its own: its `PointCloudLoader` and `CopcStreamingLoader` decode LAS/LAZ/COPC
+   * with the LAZ WebAssembly the host already serves, and its `LidarControl`,
+   * `LidarLayerAdapter`, and `DeckOverlay` render on the host's single deck.gl
+   * instance. A bundled copy carries a second deck.gl/luma.gl, which throws
+   * (luma.gl: "already initialized"), and must ship its own WebAssembly, which a
+   * desktop install cannot always serve. Use it for points the LiDAR layer does
+   * not model, or a custom point renderer; for a plain point cloud layer use
+   * {@link addPointCloudLayer}. Always present on the GeoLibre desktop and web
+   * hosts; typed optional for forward-compatibility, so plugins should call it
+   * with optional chaining.
+   */
+  getMaplibreGlLidar?: () => Promise<typeof import("maplibre-gl-lidar")>;
   /**
    * Resolve the host's shared proj4 module namespace instead of bundling a copy.
    * Its `default` export is the callable library. Pass CRS definitions directly
@@ -1454,6 +1688,17 @@ export interface GeoLibreAppAPI {
   /** Remove a previously registered menu contribution. */
   unregisterMenuContribution?: (id: string) => void;
   /**
+   * Receive files dropped on the map in a format this plugin reads. Handlers
+   * are consulted before the built-in file groups, and can decide by content
+   * for an extension they share with the core (such as `.zip`). Returns an
+   * unregister function (call it from `deactivate`). Re-registering the same id
+   * replaces the handler. Typed optional for forward-compatibility, so call it
+   * with optional chaining.
+   */
+  registerFileHandler?: (handler: GeoLibreFileHandler) => () => void;
+  /** Remove a previously registered file handler. */
+  unregisterFileHandler?: (id: string) => void;
+  /**
    * Register a plugin-owned floating panel: a draggable, closeable card the
    * host overlays on the map's top-left corner. Returns an unregister function
    * (call it from `deactivate`). The panel is not shown until
@@ -1556,6 +1801,63 @@ export interface GeoLibreMenuContribution {
   menu: GeoLibreMenuContributionTarget;
   /** The items (actions, separators, or submenus), same shape as toolbar menus. */
   items: GeoLibreToolbarMenuItem[];
+}
+
+/** What a {@link GeoLibreFileHandler} is told about a dropped file when claiming it. */
+export interface GeoLibreDroppedFileInfo {
+  /** The file name, without any directory. */
+  name: string;
+  /** Path relative to the drop, starting with the folder name. Only for files inside a dropped folder. */
+  path?: string;
+  /** Size in bytes. */
+  size: number;
+  /**
+   * Paths inside the archive, read from its central directory without loading
+   * the archive. Only for a readable `.zip`.
+   */
+  entries?: string[];
+}
+
+/** A dropped file a handler can read, the same on web and desktop. */
+export interface GeoLibreDroppedFile extends GeoLibreDroppedFileInfo {
+  /** Read the whole file. */
+  arrayBuffer: () => Promise<ArrayBuffer>;
+  /** Read the whole file as UTF-8 text. */
+  text: () => Promise<string>;
+}
+
+/**
+ * A plugin's handler for a file format dropped on the map or loaded by URL
+ * (`?data=` and the embed `addData` command). Project files are still opened
+ * first, and files no handler claims load as they would without it.
+ */
+export interface GeoLibreFileHandler {
+  /** Stable unique id used to unregister the handler. */
+  id: string;
+  /** Shown in the drop status message: "Opened by <name>". */
+  name: string;
+  /** Cheap pre-filter such as `[".zip", ".xml"]`. Only matching files are offered. */
+  extensions: string[];
+  /**
+   * Names this handler answers to as a `dataType` hint, such as `["isoxml"]`:
+   * lower-case letters, digits and hyphens, at most 32 characters. A file
+   * loaded by URL with `dataType=<name>` goes straight to {@link open}, without
+   * {@link claim} and without the {@link extensions} filter. `lidar` is built in
+   * and cannot be declared. When two handlers declare a name, the first
+   * registered one keeps it.
+   */
+  dataTypes?: string[];
+  /**
+   * Claim files from the drop. Gets every dropped file that matched
+   * {@link extensions}, so a handler can take a multi-file set. Returns the
+   * files it takes; an empty list means "not mine". A rejection counts as "not
+   * mine" too.
+   */
+  claim: (
+    files: GeoLibreDroppedFileInfo[],
+  ) => GeoLibreDroppedFileInfo[] | Promise<GeoLibreDroppedFileInfo[]>;
+  /** Load the claimed files: parse them, add layers, open a panel. */
+  open: (files: GeoLibreDroppedFile[]) => void | Promise<void>;
 }
 
 /**
@@ -1815,6 +2117,12 @@ export interface GeoLibrePlugin {
   sessionScoped?: boolean;
 }
 
+/**
+ * Optional capabilities an external plugin may declare in `plugin.json` so
+ * Manage Plugins can disclose what surfaces the plugin accesses.
+ */
+export type GeoLibrePluginCapability = "network" | "filesystem" | "sidecar" | "mapWrite" | "ui";
+
 export interface GeoLibreExternalPluginManifest {
   id: string;
   name: string;
@@ -1826,6 +2134,12 @@ export interface GeoLibreExternalPluginManifest {
    * Renderers this plugin supports. Defaults to `["maplibre"]`.
    */
   engines?: MapRendererKind[];
+  /**
+   * Optional self-declared capability labels (`network`, `filesystem`,
+   * `sidecar`, `mapWrite`, `ui`). Displayed as advisory badges for installed
+   * archive plugins in Manage Plugins; not enforced at runtime.
+   */
+  capabilities?: GeoLibrePluginCapability[];
   /**
    * Activate the plugin on startup when no saved plugin state overrides it.
    * Honored only for bundled drop-ins (public/plugins/<id>/), which are baked
@@ -1847,7 +2161,7 @@ export interface GeoLibreExternalPluginManifest {
  * Defaults to `["maplibre"]` when `engines` is omitted or empty.
  */
 export function isPluginEngineSupported(
-  plugin: Pick<GeoLibrePlugin, "engines"> | null | undefined,
+  plugin: { readonly engines?: readonly MapRendererKind[] } | null | undefined,
   engine: MapRendererKind,
 ): boolean {
   const supported: readonly MapRendererKind[] =

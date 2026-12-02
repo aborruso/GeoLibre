@@ -8,10 +8,10 @@ bundle-report/
 apps/geolibre-desktop/public/jupyterlite/
 # JupyterLite (doit) build cache, written to the working dir during the build.
 .jupyterlite.doit.db
-# The kernel-side geolibre client and the Welcome example are staged here from
+# The kernel-side geolibre client and the example notebooks are staged here from
 # their canonical backend copies by scripts/build-jupyterlite.mjs.
 apps/geolibre-desktop/jupyterlite/files/geolibre.py
-apps/geolibre-desktop/jupyterlite/files/Welcome.ipynb
+apps/geolibre-desktop/jupyterlite/files/*.ipynb
 site/
 target/
 .tauri/
@@ -53,7 +53,7 @@ uv.lock
 # denied" and exits 2, surfacing as "Jupyter server exited before it was ready
 # (exit code: 2)". Committing it also stops released builds from re-resolving
 # against live PyPI on every user's machine. The launcher passes `--frozen`
-# (src-tauri/src/lib.rs) so it is read, never rewritten.
+# (src-tauri/src/sidecar.rs and jupyter.rs) so it is read, never rewritten.
 !backend/geolibre_server/uv.lock
 
 # Playwright E2E artifacts
@@ -63,8 +63,8 @@ blob-report/
 .playwright/
 private/
 
-# Documentation screenshots are hosted on Cloudflare R2 (data.geolibre.app/images),
-# not committed to the repo, to save space.
+# Documentation screenshots are hosted at assets.geolibre.app/images (the
+# opengeos/geolibre-assets repo), not committed to this repo, to save space.
 docs/assets/screenshots/
 python/examples/my-map.geolibre.json
 
@@ -88,3 +88,7 @@ apps/geolibre-desktop/src-tauri/mas/embedded.provisionprofile
 
 # Local Android Gradle cache for the vendored Tauri geolocation plugin.
 apps/geolibre-desktop/src-tauri/vendor/tauri-plugin-geolocation/android/.gradle/
+
+# JOSS paper build outputs (openjournals/inara)
+paper/paper.pdf
+paper/jats/

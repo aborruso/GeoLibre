@@ -3,7 +3,12 @@ import { readFileSync } from "node:fs";
 import { afterEach, beforeEach, describe, it, mock } from "node:test";
 import { tool } from "@strands-agents/sdk";
 import { z } from "zod";
-import { getExternalNativePaintBridge, useAppStore } from "@geolibre/core";
+import {
+  getExternalNativePaintBridge,
+  registerS3UrlSigner,
+  unsignedSourceUrl,
+  useAppStore,
+} from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { tileRequestHeadersFor } from "@geolibre/map/tile-request-headers";
 import { createAppAPI, type AppApiHost } from "../apps/geolibre-desktop/src/lib/app-api";
@@ -26,6 +31,10 @@ import {
   registerMenuContribution,
   unregisterMenuContribution,
 } from "../packages/plugins/src/menu-contribution-registry";
+import {
+  registerFileHandler,
+  unregisterFileHandler,
+} from "../packages/plugins/src/file-handler-registry";
 import { GEO_EDITOR_PLUGIN_ID } from "../packages/plugins/src/plugin-ids";
 import { PluginManager } from "../packages/plugins/src/plugin-manager";
 import {
@@ -85,7 +94,9 @@ const DESKTOP_ONLY_MEMBERS = new Set([
   "nativeFetch",
   "downloadRemoteFile",
   "pickDownloadFolder",
+  "writeFileToFolder",
   "pickVectorFilesWithSidecars",
+  "readAllowedFile",
 ]);
 /** Members that are objects rather than functions. */
 const OBJECT_MEMBERS = new Set(["credentials"]);
@@ -191,6 +202,8 @@ function fakeHost(overrides: Partial<AppApiHost> = {}): { host: AppApiHost; call
     unregisterToolbarMenu,
     registerMenuContribution,
     unregisterMenuContribution,
+    registerFileHandler,
+    unregisterFileHandler,
     registerFloatingPanel,
     unregisterFloatingPanel,
     openFloatingPanel,
@@ -202,6 +215,8 @@ function fakeHost(overrides: Partial<AppApiHost> = {}): { host: AppApiHost; call
     isPluginEngineSupported: () => true,
     maplibreGeoEditorPlugin: {},
     startLayerGeometryEdit: unused("startLayerGeometryEdit"),
+    addLidarLayerFromUrl: unused("addLidarLayerFromUrl"),
+    addLidarLayerFromBytes: unused("addLidarLayerFromBytes"),
     ...overrides,
   } as unknown as AppApiHost;
   return { host, calls };
@@ -258,6 +273,7 @@ describe("plugin app API contract", () => {
       assert.equal(typeof api.downloadRemoteFile, "function");
       assert.equal(typeof api.pickDownloadFolder, "function");
       assert.equal(typeof api.pickVectorFilesWithSidecars, "function");
+      assert.equal(typeof api.readAllowedFile, "function");
     } finally {
       if (previous === undefined) delete globals.window;
       else globals.window = previous;
@@ -721,6 +737,210 @@ describe("plugin app API edit sessions", () => {
   });
 });
 
+describe("plugin app API S3 URL resolution", () => {
+  afterEach(() => registerS3UrlSigner(null));
+
+  it("presigns covered buckets, reads others anonymously, and leaves other URLs alone", async () => {
+    const signed: string[] = [];
+    registerS3UrlSigner({
+      covers: (bucket) => bucket === "private",
+      connections: () => [],
+      presign: async (location) => {
+        signed.push(`${location.bucket}/${location.key}`);
+        return {
+          href: `https://private.s3.amazonaws.com/${location.key}?X-Amz-Signature=sig`,
+          expiresAt: Date.now() + 60_000,
+        };
+      },
+    });
+    const api = createAppAPI(undefined, fakeHost().host);
+
+    const href = await api.resolveReadableUrl("s3://private/datasets/a/index.json");
+    assert.equal(
+      href,
+      "https://private.s3.amazonaws.com/datasets/a/index.json?X-Amz-Signature=sig",
+    );
+    // The host remembers the source, so nothing it saves keeps the signature.
+    assert.equal(unsignedSourceUrl(href), "s3://private/datasets/a/index.json");
+    assert.equal(
+      await api.resolveReadableUrl("s3://public-bucket/x/tile.bin"),
+      "https://public-bucket.s3.amazonaws.com/x/tile.bin",
+    );
+    assert.equal(
+      await api.resolveReadableUrl(" https://example.com/a.json "),
+      "https://example.com/a.json",
+    );
+    assert.deepEqual(signed, ["private/datasets/a/index.json"]);
+  });
+
+  it("rejects a missing URL and passes credential failures through", async () => {
+    registerS3UrlSigner({
+      covers: () => true,
+      connections: () => [],
+      presign: async () => {
+        throw new Error("The SSO session has expired.");
+      },
+    });
+    const api = createAppAPI(undefined, fakeHost().host);
+    await assert.rejects(api.resolveReadableUrl("  "), /non-empty string/);
+    await assert.rejects(api.resolveReadableUrl(42 as unknown as string), /non-empty string/);
+    await assert.rejects(api.resolveReadableUrl("s3://private/a.json"), /SSO session has expired/);
+    await assert.rejects(
+      api.resolveReadableUrl("s3://private/a.json", {} as AbortSignal),
+      /must be an AbortSignal/,
+    );
+  });
+
+  it("never returns a URL once the signal aborts", async () => {
+    let presigned = 0;
+    let finishLookup: () => void = () => undefined;
+    registerS3UrlSigner({
+      covers: () => true,
+      connections: () => [],
+      // A credential lookup that ignores the signal, like an SSO refresh.
+      presign: async (location) => {
+        presigned += 1;
+        await new Promise<void>((resolve) => (finishLookup = resolve));
+        return { href: `https://b.s3.amazonaws.com/${location.key}?sig`, expiresAt: Infinity };
+      },
+    });
+    const api = createAppAPI(undefined, fakeHost().host);
+
+    await assert.rejects(
+      api.resolveReadableUrl("s3://private/a.json", AbortSignal.abort()),
+      (error: Error) => error.name === "AbortError",
+    );
+    assert.equal(presigned, 0);
+
+    const controller = new AbortController();
+    const pending = api.resolveReadableUrl("s3://private/a.json", controller.signal);
+    await Promise.resolve();
+    controller.abort();
+    // Rejects while the lookup is still pending, not once it finishes.
+    await assert.rejects(pending, (error: Error) => error.name === "AbortError");
+    finishLookup();
+    assert.equal(presigned, 1);
+    // null means no signal, as an optional argument usually does in JS.
+    assert.equal(
+      await api.resolveReadableUrl(" https://example.com/a.json", null as unknown as AbortSignal),
+      "https://example.com/a.json",
+    );
+  });
+});
+
+describe("plugin app API point clouds", () => {
+  beforeEach(() => {
+    useAppStore.getState().newProject({ name: "App API point clouds" });
+  });
+
+  /** A layer like the one the LiDAR control's load handler adds. */
+  const addStoreLayer = (name: string) =>
+    useAppStore.getState().addGeoJsonLayer(name, { type: "FeatureCollection", features: [] });
+  const layerName = (id: string) =>
+    useAppStore.getState().layers.find((layer) => layer.id === id)?.name;
+
+  it("streams a URL through the shared LiDAR control and names the layer", async () => {
+    const calls: unknown[][] = [];
+    const { host } = fakeHost({
+      addLidarLayerFromUrl: async (app, url, options) => {
+        calls.push([app, url, options]);
+        return addStoreLayer("survey.copc.laz");
+      },
+    });
+    const api = createAppAPI(undefined, host);
+
+    const id = await api.addPointCloudLayer("  https://example.com/survey.copc.laz ", {
+      name: "Survey",
+    });
+    assert.deepEqual(calls, [[api, "https://example.com/survey.copc.laz", { fit: true }]]);
+    assert.equal(layerName(id), "Survey");
+
+    const kept = await api.addPointCloudLayer("https://example.com/survey.copc.laz", {
+      zoomTo: false,
+    });
+    assert.deepEqual(calls[1]?.[2], { fit: false });
+    // Without a name the layer keeps the one the LiDAR control gave it.
+    assert.equal(layerName(kept), "survey.copc.laz");
+  });
+
+  it("loads bytes and files under their file name", async () => {
+    const calls: { bytes: unknown; options: unknown }[] = [];
+    const { host } = fakeHost({
+      addLidarLayerFromBytes: async (_app, bytes, options) => {
+        calls.push({ bytes, options });
+        return addStoreLayer(options.name);
+      },
+    });
+    const api = createAppAPI(undefined, host);
+
+    const buffer = new ArrayBuffer(8);
+    await api.addPointCloudLayer(buffer, { fileName: "tile.laz" });
+    const view = calls[0]?.bytes;
+    assert.ok(view instanceof Uint8Array && view.buffer === buffer, "bytes are viewed, not copied");
+    assert.deepEqual(calls[0]?.options, { name: "tile.laz", fileName: "tile.laz", fit: true });
+
+    const file = new File([new Uint8Array(4)], "tile.copc.laz");
+    await api.addPointCloudLayer(file, { name: "Tile", zoomTo: false });
+    assert.equal(calls[1]?.bytes, file, "a File is passed through so a COPC streams");
+    assert.deepEqual(calls[1]?.options, { name: "Tile", fileName: "tile.copc.laz", fit: false });
+  });
+
+  it("rejects sources and options it cannot load, before touching the LiDAR control", async () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    const bytes = new Uint8Array(4);
+    const cases: [string, () => Promise<string>, RegExp][] = [
+      ["an empty URL", () => api.addPointCloudLayer("  "), /URL is empty/],
+      ["bytes without a file name", () => api.addPointCloudLayer(bytes), /options\.fileName/],
+      [
+        "a file name that is not a point cloud",
+        () => api.addPointCloudLayer(bytes, { fileName: "tile.tif" }),
+        /not a point cloud file name/,
+      ],
+      [
+        "a name that is not a string",
+        () => api.addPointCloudLayer(bytes, { fileName: "a.las", name: 7 as unknown as string }),
+        /options\.name must be a string/,
+      ],
+      [
+        "a source of another type",
+        () => api.addPointCloudLayer({} as unknown as string),
+        /must be a URL, a File/,
+      ],
+    ];
+    for (const [label, call, message] of cases) {
+      await assert.rejects(call, message, label);
+    }
+  });
+
+  it("rejects when the LiDAR control could not be opened", async () => {
+    const { host } = fakeHost({ addLidarLayerFromUrl: async () => null });
+    const api = createAppAPI(undefined, host);
+    await assert.rejects(
+      api.addPointCloudLayer("https://example.com/a.laz"),
+      /could not be opened/,
+    );
+  });
+
+  it("passes the LiDAR control's load errors through", async () => {
+    const { host } = fakeHost({
+      addLidarLayerFromUrl: async () => {
+        throw new Error("Enter a valid HTTP or HTTPS LiDAR URL.");
+      },
+    });
+    const api = createAppAPI(undefined, host);
+    await assert.rejects(api.addPointCloudLayer("ftp://example.com/a.laz"), /valid HTTP/);
+  });
+
+  it("memoizes the shared maplibre-gl-lidar module", async () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    const first = api.getMaplibreGlLidar();
+    assert.equal(api.getMaplibreGlLidar(), first);
+    // The module may not load under node (it expects a browser); only the
+    // memoization is under test here.
+    await first.catch(() => undefined);
+  });
+});
+
 describe("plugin app API layers", () => {
   beforeEach(() => {
     useAppStore.getState().newProject({ name: "App API layers" });
@@ -1040,6 +1260,80 @@ describe("plugin app API layers", () => {
     assert.equal(tileRequestHeadersFor(tile), undefined);
   });
 
+  it("sends a URL prefix's request headers until the plugin clears them", () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    const prefix = "https://tiles.example.org/preview/";
+    const tile = "https://tiles.example.org/preview/3/2/1.png";
+
+    api.setUrlRequestHeaders(prefix, { Authorization: "Bearer first" });
+    assert.deepEqual(tileRequestHeadersFor(tile), { Authorization: "Bearer first" });
+    assert.equal(
+      tileRequestHeadersFor("https://tiles.example.org/other/3/2/1.png"),
+      undefined,
+      "only URLs under the prefix carry them",
+    );
+    assert.deepEqual(useAppStore.getState().layers, [], "no layer is needed, and none is made");
+
+    // A refreshed token replaces the one before.
+    api.setUrlRequestHeaders(prefix, { Authorization: "Bearer second" });
+    assert.deepEqual(tileRequestHeadersFor(tile), { Authorization: "Bearer second" });
+
+    // They are the plugin's, not the project's: another project keeps them.
+    useAppStore.getState().newProject({ name: "Next" });
+    assert.deepEqual(tileRequestHeadersFor(tile), { Authorization: "Bearer second" });
+
+    // A template is cut at its first placeholder, so it names the same prefix.
+    api.setUrlRequestHeaders(`${prefix}{z}/{x}/{y}.png`, null);
+    assert.equal(tileRequestHeadersFor(tile), undefined);
+  });
+
+  it("lets a layer's own headers win over a URL prefix's", () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    api.setUrlRequestHeaders("https://tiles.example.org/", { Authorization: "Bearer broad" });
+    const layer = api.addTileLayer("Raster", "https://tiles.example.org/mosaic/{z}/{x}/{y}.png");
+    api.setLayerRequestHeaders(layer, { Authorization: "Bearer layer" });
+
+    assert.deepEqual(tileRequestHeadersFor("https://tiles.example.org/mosaic/1/1/1.png"), {
+      Authorization: "Bearer layer",
+    });
+    assert.deepEqual(tileRequestHeadersFor("https://tiles.example.org/preview/1/1/1.png"), {
+      Authorization: "Bearer broad",
+    });
+
+    api.setUrlRequestHeaders("https://tiles.example.org/", null);
+  });
+
+  it("lets a layer's own headers win over the same URL prefix set before them", () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    const prefix = "https://tiles.example.org/mosaic/";
+    api.setUrlRequestHeaders(prefix, { Authorization: "Bearer url" });
+    const layer = api.addTileLayer("Raster", `${prefix}{z}/{x}/{y}.png`);
+    api.setLayerRequestHeaders(layer, { Authorization: "Bearer layer" });
+
+    assert.deepEqual(tileRequestHeadersFor(`${prefix}1/1/1.png`), {
+      Authorization: "Bearer layer",
+    });
+
+    api.setUrlRequestHeaders(prefix, null);
+  });
+
+  it("refuses a URL prefix whose headers could reach other servers", () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    for (const unscoped of [
+      "",
+      "{z}/{x}/{y}.png",
+      "https://",
+      "https://tiles.example.org",
+      "https://{s}.example.org/",
+    ]) {
+      assert.throws(
+        () => api.setUrlRequestHeaders(unscoped, { Authorization: "Bearer token" }),
+        /could match other servers/,
+      );
+    }
+    assert.equal(tileRequestHeadersFor("https://tiles.example.org/1/1/1.png"), undefined);
+  });
+
   it("keeps a layer's headers through a token refresh, but not a move to another URL", () => {
     const api = createAppAPI(undefined, fakeHost().host);
     const vector = api.addVectorTileLayer(
@@ -1179,6 +1473,55 @@ describe("plugin app API layers", () => {
     api.removeLayer("ext-painted");
 
     assert.equal(getExternalNativePaintBridge("ext-painted"), undefined);
+  });
+
+  it("holds native registrations before paint-bridge writes and rebases a recovered re-registration", () => {
+    const api = createAppAPI(undefined, fakeHost().host);
+    const bridge = { setOpacity: () => undefined };
+    const oldPath =
+      "/private/var/mobile/Containers/Data/Application/old/Library/Application Support/org.geolibre.app/picked-documents/3cb9b477-d563-4d3e-8503-263ec23c01c5/data/roads.geojson";
+    const root =
+      "/private/var/mobile/Containers/Data/Application/current/Library/Application Support/org.geolibre.app/picked-documents";
+    api.registerExternalNativeLayer({
+      id: "ext-held",
+      name: "Keep",
+      nativeLayerIds: [],
+      paintBridge: bridge,
+    });
+    const before = useAppStore.getState().layers;
+    useAppStore.getState().setNativeDocumentCopyError("Imported-file access is unavailable.");
+    try {
+      for (const id of ["ext-held", "ext-new"]) {
+        assert.throws(
+          () =>
+            api.registerExternalNativeLayer({
+              id,
+              name: "Retained",
+              nativeLayerIds: [],
+              sourcePath: oldPath,
+              paintBridge: { setOpacity: () => undefined },
+            }),
+          /Imported-file access/,
+        );
+      }
+      assert.equal(useAppStore.getState().layers === before, true);
+      assert.equal(getExternalNativePaintBridge("ext-held") === bridge, true);
+      assert.equal(getExternalNativePaintBridge("ext-new"), undefined);
+      useAppStore.getState().setNativeDocumentCopyRoot(root);
+      api.registerExternalNativeLayer({
+        id: "ext-held",
+        name: "Retained",
+        nativeLayerIds: [],
+        sourcePath: oldPath,
+      });
+      assert.equal(
+        useAppStore.getState().layers.find((layer) => layer.id === "ext-held")?.sourcePath,
+        oldPath.replace("/Application/old/", "/Application/current/"),
+      );
+    } finally {
+      useAppStore.getState().setNativeDocumentCopyRoot(null);
+      api.unregisterExternalNativeLayer("ext-held");
+    }
   });
 
   it("routes the basemap to the Mapbox style while Mapbox is the primary renderer", () => {

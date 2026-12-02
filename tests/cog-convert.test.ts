@@ -3,6 +3,7 @@ import { readFileSync } from "node:fs";
 import { fileURLToPath } from "node:url";
 import { before, describe, it } from "node:test";
 import { CogBuilder, GeoTiffReader } from "geolibre-wasm";
+import { fromArrayBuffer } from "geotiff";
 import {
   COG_WASM_COMPRESSIONS,
   convertGeoTiffToCog,
@@ -44,6 +45,31 @@ describe("convertGeoTiffToCog", () => {
     assert.equal(await isTiledGeoTiff(stripedTiff), false);
   });
 
+  it("preserves Float64 process result samples and NaN NoData when tiling", async () => {
+    const source = new Uint8Array(
+      readFileSync(new URL("./fixtures/ogc-processes/gdps-striped-float64.tif", import.meta.url)),
+    );
+    const original = await (await fromArrayBuffer(source.buffer)).getImage();
+    const expected = (await original.readRasters())[0];
+    assert.equal(await isTiledGeoTiff(source), false);
+    const converted = await convertGeoTiffToCog(source, { float64: true });
+    const info = await readGeoTiffInfo(converted);
+    assert.equal(info.tiled, true);
+    assert.equal(info.bits_per_sample, 64);
+    assert.equal(info.sample_format, "ieeefloat");
+    assert.equal(info.epsg, 4326);
+    const output = await (await fromArrayBuffer(Uint8Array.from(converted).buffer)).getImage();
+    // geotiff_info is JSON and represents non-finite values as null. Inspect
+    // the actual GDAL tag through the independent TIFF reader instead.
+    assert.ok(Number.isNaN(output.getGDALNoData()));
+    const actual = (await output.readRasters())[0];
+    assert.deepEqual(actual, expected);
+    assert.ok(Number.isNaN(actual[0]));
+    assert.ok(
+      Array.from(expected).some((value) => Number.isFinite(value) && Math.fround(value) !== value),
+    );
+  });
+
   it("re-encodes a striped GeoTIFF as a tiled COG, preserving georeferencing", async () => {
     const cog = await convertGeoTiffToCog(stripedTiff);
     const out = await readGeoTiffInfo(cog);
@@ -71,6 +97,34 @@ describe("convertGeoTiffToCog", () => {
     }
   });
 
+  it("retains 512-pixel tiles for one- and four-band processing and GeoTIFF conversions", async () => {
+    for (const count of [1, 4]) {
+      const raster = await convertRasterDataToCog({
+        bands: Array.from({ length: count }, (_, i) =>
+          Float32Array.from([i, i + 0.5, i + 1, i + 2]),
+        ),
+        width: 2,
+        height: 2,
+        originX: 0,
+        originY: 2,
+        resX: 1,
+        resY: 1,
+        nodata: -9999,
+        geoKeys: { GTModelTypeGeoKey: 2, GeographicTypeGeoKey: 4326 },
+      });
+      const converted = await convertGeoTiffToCog(raster, { overviews: false });
+      for (const bytes of [raster, converted]) {
+        const image = await (await fromArrayBuffer(Uint8Array.from(bytes).buffer)).getImage();
+        assert.equal(image.getTileWidth(), 512);
+        assert.equal(image.getTileHeight(), 512);
+        assert.equal(image.getSamplesPerPixel(), count);
+        const bands = await image.readRasters();
+        for (let i = 0; i < count; i++)
+          assert.deepEqual(Array.from(bands[i]), [i, i + 0.5, i + 1, i + 2]);
+      }
+    }
+  });
+
   it("encodes in-memory Float32 processing results without corrupting sample bytes", async () => {
     const expected = Float32Array.from([0, 250.25, 282.2, 322.89]);
     const cog = await convertRasterDataToCog({
@@ -89,6 +143,138 @@ describe("convertGeoTiffToCog", () => {
       assert.deepEqual(Array.from(reader.read_band_f32(0)), Array.from(expected));
       assert.equal(reader.epsg, 4326);
       assert.deepEqual(Array.from(reader.geo_transform()), [2.8, 0.001, 0, 47.35, 0, -0.001]);
+    } finally {
+      reader.free();
+    }
+  });
+
+  it("keeps NoData out of the overviews of a processing result (#3255)", async () => {
+    // An NDVI-like result (values in -1..1) with a 3-pixel -9999 NoData border:
+    // big enough for overviews, and a border that does not line up with the
+    // 2x2 / 4x4 overview blocks, so a block straddles NoData and valid pixels.
+    // Such a block averages its valid pixels, so only the 64-pixel NoData corner
+    // is wide enough to cover whole blocks and stay masked at every level.
+    const size = 1100;
+    const border = 3;
+    const corner = 64;
+    const nodata = -9999;
+    const band = new Float32Array(size * size);
+    for (let row = 0; row < size; row += 1) {
+      for (let col = 0; col < size; col += 1) {
+        const edge =
+          row < border ||
+          col < border ||
+          row >= size - border ||
+          col >= size - border ||
+          (row < corner && col < corner);
+        band[row * size + col] = edge ? nodata : ((row + col) % 100) / 100 - 0.5;
+      }
+    }
+    const raster = {
+      bands: [band],
+      width: size,
+      height: size,
+      originX: 432262.5,
+      originY: 4605367.5,
+      resX: 15,
+      resY: 15,
+      nodata,
+      geoKeys: { GTModelTypeGeoKey: 1, ProjectedCSTypeGeoKey: 32617 },
+    };
+    const { fromArrayBuffer } = await import("geotiff");
+    const assertNoBlends = async (cog: Uint8Array, keepsSentinel: boolean) => {
+      const tiff = await fromArrayBuffer(
+        cog.buffer.slice(cog.byteOffset, cog.byteOffset + cog.byteLength) as ArrayBuffer,
+      );
+      const count = await tiff.getImageCount();
+      assert.ok(count > 1, "expected an overview pyramid");
+      // Whatever sentinel the COG declares, every pixel is either NoData or a
+      // valid value: no blend of the two.
+      const declared = (await tiff.getImage(0)).getGDALNoData();
+      assert.ok(declared !== null, "the COG declares NoData");
+      const isNoData = (value: number) => Number.isNaN(value) || value === declared;
+
+      for (let index = 0; index < count; index += 1) {
+        const image = await tiff.getImage(index);
+        const [values] = (await image.readRasters()) as unknown as Float32Array[];
+        let masked = 0;
+        let valid = 0;
+        for (const value of values) {
+          // A COG that feeds tools must hold the sentinel it declares, not NaN.
+          if (keepsSentinel) assert.ok(!Number.isNaN(value), `level ${index} holds NaN`);
+          if (isNoData(value)) {
+            masked += 1;
+            continue;
+          }
+          valid += 1;
+          // Before the fix the coarsest level held blends such as -9374 and
+          // -624, and the renderer's auto stretch read them as data.
+          assert.ok(value >= -0.5 && value <= 0.5, `level ${index} holds ${value}`);
+        }
+        assert.ok(masked > 0, `level ${index} keeps its NoData corner`);
+        assert.ok(valid > 0, `level ${index} keeps valid data`);
+        // A block straddling the left border averages its valid pixels instead
+        // of going blank: level 1's blocks are wider than the 3-pixel border.
+        if (index === 1) {
+          const edge = values[Math.floor(image.getHeight() / 2) * image.getWidth()];
+          assert.ok(!isNoData(edge), `the mixed block at level 1 holds ${edge}`);
+        }
+      }
+    };
+
+    // The default keeps the raster's own sentinel for COGs that feed tools.
+    const plain = await convertRasterDataToCog(raster);
+    assert.equal((await readGeoTiffInfo(plain)).nodata, nodata);
+    await assertNoBlends(plain, true);
+
+    await assertNoBlends(await convertRasterDataToCog(raster, { nanNodata: true }), false);
+  });
+
+  it("matches a fractional NoData sentinel in Float32 precision under nanNodata", async () => {
+    const cog = await convertRasterDataToCog(
+      {
+        bands: [Float32Array.from([-9999.9, 0.5])],
+        width: 2,
+        height: 1,
+        originX: 0,
+        originY: 1,
+        resX: 1,
+        resY: 1,
+        nodata: -9999.9,
+        geoKeys: { GTModelTypeGeoKey: 2, GeographicTypeGeoKey: 4326 },
+      },
+      { nanNodata: true },
+    );
+    const reader = new GeoTiffReader(cog);
+    try {
+      const band = reader.read_band_f32(0);
+      assert.ok(Number.isNaN(band[0]));
+      assert.equal(band[1], 0.5);
+    } finally {
+      reader.free();
+    }
+  });
+
+  it("writes non-finite samples as NaN under nanNodata even without declared NoData", async () => {
+    const cog = await convertRasterDataToCog(
+      {
+        bands: [Float32Array.from([0.25, Number.POSITIVE_INFINITY, -0.5, 0.75])],
+        width: 4,
+        height: 1,
+        originX: 0,
+        originY: 1,
+        resX: 1,
+        resY: 1,
+        nodata: null,
+        geoKeys: { GTModelTypeGeoKey: 2, GeographicTypeGeoKey: 4326 },
+      },
+      { nanNodata: true },
+    );
+    const reader = new GeoTiffReader(cog);
+    try {
+      const band = Array.from(reader.read_band_f32(0));
+      assert.deepEqual([band[0], band[2], band[3]], [0.25, -0.5, 0.75]);
+      assert.ok(Number.isNaN(band[1]));
     } finally {
       reader.free();
     }

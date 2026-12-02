@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
 import { afterEach, test } from "node:test";
-import { setMapViewUrl, setPluginUrlParameters } from "../apps/geolibre-desktop/src/lib/live-url";
+import {
+  compactCoordinateKeys,
+  setMapCrsUrl,
+  setMapViewUrl,
+  setPluginUrlParameters,
+} from "../apps/geolibre-desktop/src/lib/live-url";
 import { PluginManager } from "../packages/plugins/src/plugin-manager";
 import type { GeoLibreAppAPI, GeoLibrePlugin } from "../packages/plugins/src/types";
 
@@ -423,4 +428,53 @@ test("failed URL cleanup retains publication state until a later activation fail
     await attempt();
     assert.equal(url.params().get("own"), "fresh");
   }
+});
+
+test("the address follows the map's CRS and keeps a link's spelling of it", () => {
+  const url = address("?lat=1&lon=2&zoom=3");
+  setMapCrsUrl("EPSG:32632");
+  assert.equal(url.params().get("crs"), "EPSG:32632");
+  assert.equal(url.params().get("lat"), "1");
+  setMapCrsUrl(null);
+  assert.equal(url.params().has("crs"), false);
+
+  const preset = address("?crs=EPSG:3413");
+  setMapCrsUrl("earth-arctic");
+  assert.equal(preset.params().get("crs"), "EPSG:3413");
+  assert.equal(preset.writes(), 0);
+  setMapCrsUrl("mars-north-polar");
+  assert.equal(preset.params().get("crs"), "mars-north-polar");
+});
+
+test("the live view replaces a compact z/lat/lon launch token", () => {
+  const url = address("?14/39.5442/-119.8160&url=project.json");
+  setMapViewUrl({ center: [-119.82115, 39.545524], zoom: 14, bearing: 0, pitch: 0 });
+  assert.deepEqual([...url.params().keys()], ["url", "lat", "lon", "zoom"]);
+  assert.equal(new URL(url.href()).search.includes("%2F"), false);
+
+  // An address an earlier build already rewrote is cleaned on the next move.
+  const stale = address("?14%2F39.5442%2F-119.8160=&lat=40&lon=-100&zoom=5");
+  setMapViewUrl({ center: [-100, 40], zoom: 5, bearing: 0, pitch: 0 });
+  assert.equal(new URL(stale.href()).search, "?lat=40&lon=-100&zoom=5");
+});
+
+test("compact token detection ignores keyed values and other bare keys", () => {
+  assert.deepEqual(compactCoordinateKeys(new URLSearchParams("?12/40.7/-74&embed")), [
+    "12/40.7/-74",
+  ]);
+  assert.deepEqual(
+    compactCoordinateKeys(new URLSearchParams("?url=a/b/c&maponly&a/b=&a/b/c&12/95/0")),
+    [],
+  );
+  // An encoded delimiter decodes into the key and must not smuggle in lat/lon.
+  assert.deepEqual(compactCoordinateKeys(new URLSearchParams("?a/b/c%26lat%3D40%26lon%3D-74")), []);
+  const url = address("?a/b/c");
+  setMapViewUrl({ center: [0, 0], zoom: 1, bearing: 0, pitch: 0 });
+  assert.equal(url.params().has("a/b/c"), true, "non-coordinate bare keys survive");
+});
+
+test("a plugin cannot claim the crs parameter", () => {
+  const url = address("?crs=EPSG:32632");
+  setPluginUrlParameters(new URLSearchParams({ crs: "EPSG:4326" }), ["crs"]);
+  assert.equal(url.params().get("crs"), "EPSG:32632");
 });

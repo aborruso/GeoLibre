@@ -142,6 +142,15 @@ def test_set_labels_writes_a_complete_labels_object(proj):
     assert authoring.find_layer(proj, "Cities")["style"]["labels"] == labels
 
 
+def test_set_labels_one_per_polygon(proj):
+    """Polygons are labeled once by default; one_per_polygon=False opts out."""
+    assert authoring.set_labels(proj, "Cities", "name")["onePerPolygon"] is True
+    labels = authoring.set_labels(proj, "Cities", one_per_polygon=False)
+    assert labels["onePerPolygon"] is False
+    with pytest.raises(ValueError):
+        authoring.set_labels(proj, "Cities", one_per_polygon="no")
+
+
 def test_set_labels_keeps_unspecified_settings(proj):
     """A second call restyles without restating the field."""
     authoring.set_labels(proj, "Cities", "name", size=20)
@@ -566,12 +575,52 @@ def _ts_union(name: str) -> set[str]:
 
 
 @needs_repo
+def test_project_constants_json_in_sync_with_core():
+    """Python and core project-constants.json files match byte-for-byte."""
+    core_json = (REPO / "packages" / "core" / "src" / "project-constants.json").read_text(
+        encoding="utf-8"
+    )
+    py_json = (REPO / "python" / "src" / "geolibre" / "project-constants.json").read_text(
+        encoding="utf-8"
+    )
+    assert py_json == core_json, (
+        "Run `node scripts/sync-project-constants.mjs` to sync project-constants.json"
+    )
+    data = json.loads(core_json)
+    assert project.PROJECT_VERSION == data["PROJECT_VERSION"]
+    assert project.DEFAULT_LAYER_STYLE == data["DEFAULT_LAYER_STYLE"]
+    assert project.DEFAULT_LABEL_STYLE == data["DEFAULT_LAYER_STYLE"]["labels"]
+    assert project.DEFAULT_PROJECT_PREFERENCES == data["DEFAULT_PROJECT_PREFERENCES"]
+    assert project.DEFAULT_STORY_MAP == data["DEFAULT_STORY_MAP"]
+    assert project.PLUGIN_STATE_IDS == frozenset(data["PLUGIN_STATE_IDS"])
+    assert "maplibre-gl-geolens" in project.PLUGIN_STATE_IDS
+    assert list(project.VECTOR_COLOR_RAMPS) == data["VECTOR_COLOR_RAMPS"]
+
+
+@needs_repo
 def test_label_defaults_match_types_ts():
-    """DEFAULT_LABEL_STYLE mirrors DEFAULT_LAYER_STYLE.labels exactly."""
-    source = TYPES_TS.read_text(encoding="utf-8")
-    style = _ts_object_literal(source, "export const DEFAULT_LAYER_STYLE: LayerStyle =")
-    labels = _ts_literal_values(_ts_object_literal(style, "labels:"))
-    assert labels == project.DEFAULT_LABEL_STYLE
+    """DEFAULT_LABEL_STYLE mirrors project-constants.json DEFAULT_LAYER_STYLE.labels exactly."""
+    data = json.loads(
+        (REPO / "packages" / "core" / "src" / "project-constants.json").read_text(encoding="utf-8")
+    )
+    assert data["DEFAULT_LAYER_STYLE"]["labels"] == project.DEFAULT_LABEL_STYLE
+
+
+def test_set_labels_preserves_configured_hidden_style(proj):
+    """Updating a configured hidden label style preserves enabled=False and prior options."""
+    first = authoring.set_labels(proj, "Cities", enabled=False, size=20)
+    assert first["enabled"] is False
+    assert first["size"] == 20
+
+    second = authoring.set_labels(proj, "Cities", color="#ff0000")
+    assert second["enabled"] is False
+    assert second["size"] == 20
+    assert second["color"] == "#ff0000"
+
+    third = authoring.set_labels(proj, "Cities", "name")
+    assert third["enabled"] is False
+    assert third["size"] == 20
+    assert third["field"] == "name"
 
 
 @needs_repo
@@ -588,10 +637,11 @@ def test_label_and_story_vocabularies_match_types_ts():
 
 @needs_repo
 def test_story_defaults_match_types_ts():
-    """DEFAULT_STORY_MAP mirrors the app's DEFAULT_STORY_MAP."""
-    source = TYPES_TS.read_text(encoding="utf-8")
-    body = _ts_object_literal(source, "export const DEFAULT_STORY_MAP: StoryMap =")
-    assert _ts_literal_values(body) == project.DEFAULT_STORY_MAP
+    """DEFAULT_STORY_MAP mirrors project-constants.json DEFAULT_STORY_MAP."""
+    data = json.loads(
+        (REPO / "packages" / "core" / "src" / "project-constants.json").read_text(encoding="utf-8")
+    )
+    assert data["DEFAULT_STORY_MAP"] == project.DEFAULT_STORY_MAP
 
 
 @needs_repo
@@ -652,6 +702,7 @@ def build_round_trip_project() -> dict:
         temporal_extent=("2019-01-01", "2019-12-31T12:00:00Z"),
         links=["https://example.org", {"href": "https://example.org/l", "rel": "license"}],
     )
+    authoring.set_floor_picker(p, "cities", "pop", 50, mode="below")
     authoring.set_plugin_state(
         p, "maplibre-gl-graticule", {"interval": 10, "color": "#888888"}, position="top-left"
     )

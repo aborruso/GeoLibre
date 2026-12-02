@@ -1,5 +1,5 @@
 /**
- * The host side of the public plugin API: the {@link GeoLibreAppAPI} object
+ * The host side of the public plugin API: the `GeoLibreAppAPI` object
  * handed to every plugin's `activate`/`deactivate`/state hooks.
  *
  * Everything the API reaches through the `@geolibre/plugins` and `@geolibre/map`
@@ -13,8 +13,10 @@
  */
 import type * as Proj4 from "proj4";
 import {
+  assertImportedDocumentCopiesAvailable,
   clearExternalNativePaintBridge,
   setExternalNativePaintBridge,
+  rebaseImportedDocumentLayer,
   useAppStore,
   type AppState,
   explainS3ReadError,
@@ -28,12 +30,14 @@ import type {
   GeoLibreCogLayerOptions,
   GeoLibreCogRenderEngine,
   GeoLibreControlPanelId,
+  GeoLibreMeasureOptions,
   GeoLibreMinimapOptions,
   GeoLibreDeckGL,
   GeoLibreDownloadFolder,
   GeoLibreEditSessionChange,
   GeoLibreExternalNativeLayerRegistration,
   GeoLibreFileDialogOptions,
+  GeoLibrePointCloudLayerOptions,
   GeoLibreRasterWindowOptions,
   GeoLibreTileLayerOptions,
   GeoLibreVectorTileLayerOptions,
@@ -50,6 +54,7 @@ import { Channel, invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { readDir, readFile } from "@tauri-apps/plugin-fs";
 import type { RefObject } from "react";
+import type { FeatureCollection } from "geojson";
 import {
   createWmsTileUrl,
   normalizeWmsCrs,
@@ -57,10 +62,14 @@ import {
 } from "../components/layout/add-data/helpers";
 import { ensureFileExtension, useFileNamePrompt } from "../hooks/useFileNamePrompt";
 import type { buildProjectEgressSnapshot } from "./build-project-snapshot";
+import { abortReason, untilAborted } from "./abortable";
 import { cogEngineDefaults } from "./cog-render-engine";
 import { appendDiagnostic } from "./diagnostics";
 import { createExternalNativeStoreLayer } from "./external-native-layer";
-import { resolvePluginAssetUrlForLoadedPlugin } from "./external-plugins";
+import {
+  readPluginAssetForLoadedPlugin,
+  resolvePluginAssetUrlForLoadedPlugin,
+} from "./external-plugins";
 import { startGeometryEditSession } from "./geometry-edit-session";
 import { setPluginUrlParameters } from "./live-url";
 import { isDesktopRuntime } from "./is-mobile";
@@ -79,12 +88,18 @@ import { createPluginMapCrsApi } from "./plugin-map-crs";
 import { createPluginHttpSend, createPluginNativeFetch } from "./plugin-native-fetch";
 import { authorizeInPopup, getPluginOAuthRedirectUri } from "./plugin-oauth";
 import { openProjectFromUrlForPlugin } from "./plugin-open-project";
+import { addPluginPointCloudLayer } from "./plugin-point-cloud-layer";
 import {
   clearLayerRequestHeaders,
   setPluginLayerRequestHeaders,
+  setPluginUrlRequestHeaders,
 } from "./plugin-tile-request-headers";
 import { addPluginVectorTileLayer } from "./plugin-vector-tile-layer";
-import { createRemoteDownload, type RemoteDownloadProgress } from "./remote-download";
+import {
+  createRemoteDownload,
+  createWriteFileToFolder,
+  type RemoteDownloadProgress,
+} from "./remote-download";
 import { requestSpaceborneLidarGranule } from "./spaceborne-lidar-handoff";
 import { addPluginWfsLayer } from "./plugin-wfs-layer";
 import {
@@ -92,6 +107,7 @@ import {
   openLocalDataFileWithFallback,
   pickVectorFilesWithSidecars,
   readVectorFileWithSidecars,
+  saveBinaryFileWithFallback,
   saveTextFileWithFallback,
 } from "./tauri-io";
 import {
@@ -139,6 +155,8 @@ export interface AppApiHost extends Pick<
   | "unregisterToolbarMenu"
   | "registerMenuContribution"
   | "unregisterMenuContribution"
+  | "registerFileHandler"
+  | "unregisterFileHandler"
   | "registerFloatingPanel"
   | "unregisterFloatingPanel"
   | "openFloatingPanel"
@@ -148,9 +166,12 @@ export interface AppApiHost extends Pick<
   | "getLastGeometryEditEnd"
   | "subscribeGeometryEdit"
   | "isPluginEngineSupported"
-  | "maplibreGeoEditorPlugin"
   | "startLayerGeometryEdit"
+  | "addLidarLayerFromUrl"
+  | "addLidarLayerFromBytes"
 > {
+  /** Metadata needed to decide whether the edit session supports the engine. */
+  maplibreGeoEditorPlugin: Parameters<PluginsModule["isPluginEngineSupported"]>[0];
   /** The shared plugin manager, for `activatePlugin`/`deactivatePlugin`. */
   plugins: Pick<
     PluginManager,
@@ -243,7 +264,7 @@ function activeMapTool(
 }
 
 /**
- * Builds the {@link GeoLibreAppAPI} object handed to plugins.
+ * Builds the `GeoLibreAppAPI` object handed to plugins.
  *
  * Each call returns a fresh object; members read the store and the map engine
  * lazily (`mapControllerRef.current` is dereferenced per call), so an API built
@@ -387,6 +408,8 @@ export function createAppAPI(
       addPluginVectorTileLayer(name, url, options),
     setLayerRequestHeaders: (layerId: string, headers: Record<string, string> | null) =>
       setPluginLayerRequestHeaders(layerId, headers),
+    setUrlRequestHeaders: (urlPrefix: string, headers: Record<string, string> | null) =>
+      setPluginUrlRequestHeaders(urlPrefix, headers),
     addWmsLayer: (name: string, options: GeoLibreWmsLayerOptions) => {
       const {
         beforeLayerId,
@@ -564,18 +587,51 @@ export function createAppAPI(
         }
       }),
     fetchArrayBuffer: fetchRemoteArrayBuffer,
+    // The host's own URL resolution, so a plugin reads private S3 objects
+    // through a configured connection without ever seeing its credentials.
+    resolveReadableUrl: (url: string, signal?: AbortSignal) => {
+      // External plugins call through a JS boundary TypeScript cannot check.
+      if (typeof url !== "string" || !url.trim()) {
+        return Promise.reject(new TypeError("resolveReadableUrl: url must be a non-empty string."));
+      }
+      if (signal != null && !isAbortSignalLike(signal)) {
+        return Promise.reject(new TypeError("resolveReadableUrl: signal must be an AbortSignal."));
+      }
+      const abort = signal ?? undefined;
+      // Skip the lookup once aborted, and never return a URL after an abort.
+      if (abort?.aborted) return Promise.reject(abortReason(abort));
+      return untilAborted(resolveReadableUrl(url.trim(), abort), abort);
+    },
     nativeFetch: isTauriRuntime() ? pluginNativeFetch() : undefined,
+    // The public signature is path-only; the plugin manager's scoped API
+    // appends the owner id (as it does for `credentials`), so a plugin cannot
+    // name another plugin's allowlist.
+    readAllowedFile: isTauriRuntime()
+      ? (((path: string, ownerPluginId: string) =>
+          invoke<string>("read_allowed_file", {
+            pluginId: ownerPluginId,
+            path,
+          })) as unknown as GeoLibrePlugins.GeoLibreAppAPI["readAllowedFile"])
+      : undefined,
     downloadRemoteFile: isDesktopRuntime()
       ? createRemoteDownload(invoke, () => new Channel<RemoteDownloadProgress>())
       : undefined,
     pickDownloadFolder: isDesktopRuntime()
       ? () => invoke<GeoLibreDownloadFolder | null>("pick_download_folder")
       : undefined,
+    writeFileToFolder: isDesktopRuntime() ? createWriteFileToFolder(invoke) : undefined,
     openSpaceborneLidarUrl: (url: string, fileName: string, headers?: Record<string, string>) =>
       requestSpaceborneLidarGranule({ url, fileName, ...(headers ? { headers } : {}) }),
     openSpaceborneLidarGranule: (data: ArrayBuffer, fileName: string) =>
       requestSpaceborneLidarGranule({ data, fileName }),
+    // Point clouds go through the components plugin's shared LiDAR control,
+    // like Add Data → LiDAR, so the layer is listed, styled and saved as usual.
+    addPointCloudLayer: (
+      source: string | File | ArrayBuffer | Uint8Array,
+      options?: GeoLibrePointCloudLayerOptions,
+    ) => addPluginPointCloudLayer(api, host, source, options),
     resolvePluginAssetUrl: resolvePluginAssetUrlForLoadedPlugin,
+    readPluginAsset: readPluginAssetForLoadedPlugin,
     activatePlugin: async (pluginId: string, state?: unknown) => {
       const activated = await manager.activate(pluginId, api);
       if (!activated || !manager.isActive(pluginId)) return false;
@@ -604,6 +660,10 @@ export function createAppAPI(
     ...createPluginLayerVisibilityActions(),
     fitBounds: (bounds: [number, number, number, number]) =>
       mapControllerRef?.current?.fitBounds(bounds),
+    fitLayer: (layerId: string) => {
+      const layer = useAppStore.getState().layers.find((item) => item.id === layerId);
+      return Boolean(layer && mapControllerRef?.current?.fitLayer(layer));
+    },
     getViewBounds: () => mapControllerRef?.current?.getViewBounds() ?? null,
     getMap: () => mapControllerRef?.current?.getMap() ?? null,
     readRasterWindow: (layerId: string, options: GeoLibreRasterWindowOptions) =>
@@ -612,6 +672,17 @@ export function createAppAPI(
     ...createPluginMapCrsApi({
       getEngine: () => mapControllerRef?.current,
       eventTarget: typeof window === "undefined" ? undefined : window,
+      canResolve: async (mapCrs) => {
+        const { resolveMapCrs } = await import("@geolibre/map");
+        return (await resolveMapCrs(mapCrs)) !== null;
+      },
+      applyPreferences: (patch) => {
+        const state = useAppStore.getState();
+        state.setPreferences({
+          ...state.preferences,
+          map: { ...state.preferences.map, ...patch },
+        });
+      },
     }),
     getArcgisView: () => {
       const engine = mapControllerRef?.current;
@@ -801,6 +872,39 @@ export function createAppAPI(
         console.error(`Could not export ${filename}.`, error);
       });
     },
+    saveBinaryFile: async (
+      filename: string,
+      data: Blob | Uint8Array,
+      options?: GeoLibreFileDialogOptions,
+    ) => {
+      const extensions = options?.extensions?.length ? options.extensions : ["bin"];
+      const description = options?.description ?? (extensions[0]?.toUpperCase() || "BIN");
+      const mimeType = options?.mimeType ?? "application/octet-stream";
+      const acceptMime = mimeType.split(";")[0].trim() || "application/octet-stream";
+      let defaultName = filename;
+      if (options?.promptName && browserSaveFallsBackToDownload()) {
+        const chosen = await useFileNamePrompt.getState().prompt({
+          defaultName: filename,
+        });
+        if (chosen === null) return null;
+        defaultName = ensureFileExtension(chosen, extensions);
+      }
+      return saveBinaryFileWithFallback(data, {
+        defaultName,
+        filters: [{ name: description, extensions }],
+        browserTypes: [
+          {
+            description,
+            accept: { [acceptMime]: extensions.map((ext) => `.${ext}`) },
+          },
+        ],
+        mimeType,
+      });
+    },
+    exportGeoParquetFile: async (filename: string, data: FeatureCollection) => {
+      const { exportVectorLayer } = await import("./vector-export");
+      return exportVectorLayer(data, "geoparquet", filename);
+    },
     importTextFile: (options?: GeoLibreFileDialogOptions) => {
       const extensions = options?.extensions ?? ["json"];
       return openLocalDataFileWithFallback({
@@ -812,7 +916,9 @@ export function createAppAPI(
     registerExternalNativeLayer: (registration: GeoLibreExternalNativeLayerRegistration) => {
       const state = useAppStore.getState();
       const existing = state.layers.find((layer) => layer.id === registration.id);
-      const layer = createExternalNativeStoreLayer(registration, existing);
+      const incoming = createExternalNativeStoreLayer(registration, existing);
+      assertImportedDocumentCopiesAvailable([incoming], state.nativeDocumentCopyError);
+      const layer = rebaseImportedDocumentLayer(incoming, state.nativeDocumentCopyRoot);
       // A re-registration that omits paintBridge drops the previous one, so the
       // plugin owns the bridge the same way it owns `style`/`source`. Set it
       // before the store write so the first sync already sees it.
@@ -830,8 +936,10 @@ export function createAppAPI(
         state.removeLayer(id);
       }
     },
-    openControlPanel: (id: GeoLibreControlPanelId, options?: GeoLibreMinimapOptions): void =>
-      host.openControlPanel(api, id, options),
+    openControlPanel: (
+      id: GeoLibreControlPanelId,
+      options?: GeoLibreMinimapOptions | GeoLibreMeasureOptions,
+    ): void => host.openControlPanel(api, id, options),
     closeControlPanel: (id: GeoLibreControlPanelId): void => host.closeControlPanel(api, id),
     isControlPanelVisible: host.isControlPanelVisible,
     addMapControl: (
@@ -899,6 +1007,16 @@ export function createAppAPI(
           throw error;
         }));
     })(),
+    // Same for maplibre-gl-lidar: its loaders decode LAZ with the WebAssembly
+    // the host serves, and its layers render on the host's deck.gl instance.
+    getMaplibreGlLidar: (() => {
+      let cached: Promise<typeof import("maplibre-gl-lidar")> | undefined;
+      return () =>
+        (cached ??= import("maplibre-gl-lidar").catch((error) => {
+          cached = undefined;
+          throw error;
+        }));
+    })(),
     // Share the host's proj4 instance; memoize loads but allow retry after failure.
     getProj4: (() => {
       let cached: Promise<typeof Proj4> | undefined;
@@ -956,6 +1074,8 @@ export function createAppAPI(
     unregisterToolbarMenu: host.unregisterToolbarMenu,
     registerMenuContribution: host.registerMenuContribution,
     unregisterMenuContribution: host.unregisterMenuContribution,
+    registerFileHandler: host.registerFileHandler,
+    unregisterFileHandler: host.unregisterFileHandler,
     registerFloatingPanel: host.registerFloatingPanel,
     unregisterFloatingPanel: host.unregisterFloatingPanel,
     openFloatingPanel: host.openFloatingPanel,
@@ -988,6 +1108,17 @@ export async function fetchRemoteArrayBuffer(url: string): Promise<ArrayBuffer> 
     );
   }
   return fetchWebviewArrayBuffer(url);
+}
+
+/** Whether `value` quacks like an `AbortSignal` (it may come from another realm). */
+function isAbortSignalLike(value: unknown): value is AbortSignal {
+  const signal = value as AbortSignal | null;
+  return (
+    typeof signal === "object" &&
+    signal !== null &&
+    typeof signal.aborted === "boolean" &&
+    typeof signal.addEventListener === "function"
+  );
 }
 
 /** The webview's own fetch, through the dev raster proxy in local development. */

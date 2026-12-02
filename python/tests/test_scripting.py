@@ -2,17 +2,41 @@
 
 from __future__ import annotations
 
+import asyncio
 import base64
 import contextlib
+import gc
 import json
+import pathlib
 import sys
+import threading
+import time
 import types
+import warnings
 
+import ipywidgets
 import pytest
 
 import geolibre.geolibre as gmod
 from geolibre.geolibre import Feature, Layer, Map
 from geolibre.project import redact_credentials
+
+_CHROME_ENV = (
+    "GEOLIBRE_TOOLBAR",
+    "GEOLIBRE_LAYER_PANEL",
+    "GEOLIBRE_STYLE_PANEL",
+    "GEOLIBRE_STATUS_BAR",
+    "GEOLIBRE_APP_LAYOUT",
+    "GEOLIBRE_THEME",
+    "GEOLIBRE_RENDERER",
+)
+
+
+@pytest.fixture(autouse=True)
+def _no_geolibre_env(monkeypatch):
+    """Keep GEOLIBRE_* defaults in the developer's shell out of every test."""
+    for name in _CHROME_ENV:
+        monkeypatch.delenv(name, raising=False)
 
 
 @pytest.fixture
@@ -97,6 +121,111 @@ def test_wait_for_result_times_out(monkeypatch):
     slot = {"done": False, "ok": False, "value": None, "error": None}
     with pytest.raises(TimeoutError, match="timed out"):
         Map._wait_for_result(slot, "getCenter", 0.05)
+
+
+# -- _wait_for_result fallback (no kernel pump, e.g. inside Shiny) ----------
+
+
+def _resolve_slot_later(slot, delay=0.1):
+    """Resolve a pending-result slot from another thread after `delay` seconds."""
+
+    def resolve():
+        time.sleep(delay)
+        slot["done"] = True
+        slot["ok"] = True
+
+    t = threading.Thread(target=resolve, daemon=True)
+    t.start()
+    return t
+
+
+def test_wait_for_result_sleep_polls_when_no_jupyter_ui_poll(monkeypatch):
+    # Without jupyter_ui_poll (and no event loop on this thread), fall back to
+    # a plain sleep-poll -- the reply is delivered by a loop on another thread.
+    monkeypatch.setitem(sys.modules, "jupyter_ui_poll", None)
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+    t = _resolve_slot_later(slot)
+    Map._wait_for_result(slot, "getCenter", 5)
+    t.join()
+    assert slot["done"]
+
+
+def test_wait_for_result_sleep_poll_times_out(monkeypatch):
+    monkeypatch.setitem(sys.modules, "jupyter_ui_poll", None)
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+    with pytest.raises(TimeoutError, match="timed out"):
+        Map._wait_for_result(slot, "getCenter", 0.05)
+
+
+def test_wait_for_result_raises_on_event_loop_thread_without_pump(monkeypatch):
+    # Blocking a thread that runs an event loop would freeze the loop that
+    # delivers the reply, so it must raise guidance instead of hanging.
+    monkeypatch.setitem(sys.modules, "jupyter_ui_poll", None)
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+
+    async def main():
+        Map._wait_for_result(slot, "flyTo", 5)
+
+    with pytest.raises(RuntimeError, match="worker thread"):
+        asyncio.run(main())
+
+
+def test_wait_for_result_falls_back_when_ui_events_has_no_kernel(monkeypatch):
+    # jupyter_ui_poll importable but no live kernel to pump (its ui_events
+    # raises): fall back to the sleep-poll rather than erroring.
+    @contextlib.contextmanager
+    def broken_ui_events():
+        raise AttributeError("'NoneType' object has no attribute 'kernel'")
+        yield
+
+    monkeypatch.setitem(
+        sys.modules,
+        "jupyter_ui_poll",
+        types.SimpleNamespace(ui_events=broken_ui_events),
+    )
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+    t = _resolve_slot_later(slot)
+    Map._wait_for_result(slot, "getCenter", 5)
+    t.join()
+    assert slot["done"]
+
+
+def test_wait_for_result_falls_back_when_ui_events_raises_on_call(monkeypatch):
+    # The no-kernel AttributeError can come from calling ui_events() itself,
+    # before its context manager is entered; that call must fall back too.
+    def broken_ui_events():
+        raise AttributeError("'NoneType' object has no attribute 'kernel'")
+
+    monkeypatch.setitem(
+        sys.modules,
+        "jupyter_ui_poll",
+        types.SimpleNamespace(ui_events=broken_ui_events),
+    )
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+    t = _resolve_slot_later(slot)
+    Map._wait_for_result(slot, "getCenter", 5)
+    t.join()
+    assert slot["done"]
+
+
+def test_wait_for_result_propagates_errors_raised_while_pumping(monkeypatch):
+    # Only "no kernel" should trigger the fallback. A failure inside the pump
+    # loop is a real error and must surface, not be swallowed into a sleep-poll.
+    def failing_poll(_n=1):
+        raise AttributeError("reply handler broke")
+
+    @contextlib.contextmanager
+    def pump_that_fails():
+        yield failing_poll
+
+    monkeypatch.setitem(
+        sys.modules,
+        "jupyter_ui_poll",
+        types.SimpleNamespace(ui_events=pump_that_fails),
+    )
+    slot = {"done": False, "ok": False, "value": None, "error": None}
+    with pytest.raises(AttributeError, match="reply handler broke"):
+        Map._wait_for_result(slot, "getCenter", 5)
 
 
 def test_result_for_unknown_request_is_ignored(m):
@@ -595,6 +724,31 @@ def test_redact_credentials_keeps_header_values_that_only_reference_a_variable()
     assert safe["layers"][0]["source"] == {"requestHeaders": {"Authorization": "Bearer ${T}"}}
 
 
+@pytest.mark.parametrize(
+    "parameter", ["X-Goog-Signature", "X-Goog-Credential", "x-goog-date", "X%2DGoog%2DExpires"]
+)
+def test_python_redaction_removes_gcs_signing_parameters(parameter: str) -> None:
+    """Remove Google signing parameters from exported layer URLs.
+
+    Args:
+        parameter: The signed URL parameter spelling to redact.
+    """
+    original = {
+        "layers": [
+            {
+                "source": {
+                    "url": f"https://storage.googleapis.com/bucket/data.json?foo=1&{parameter}=query-secret#view=x&{parameter}=fragment-secret"
+                }
+            }
+        ]
+    }
+    safe = redact_credentials(original)
+    assert safe["layers"][0]["source"]["url"] == (
+        "https://storage.googleapis.com/bucket/data.json?foo=1#view=x"
+    )
+    assert "query-secret" in original["layers"][0]["source"]["url"]
+
+
 def test_python_redaction_sweeps_layer_connection():
     """`connection.lastError` is free-form error text and must be swept too."""
     safe = redact_credentials(
@@ -661,7 +815,7 @@ def test_to_html_carries_the_layout_and_theme(monkeypatch, layout, theme, flags)
     # map-only notebook map exports as map-only (#2764).
     monkeypatch.setattr(gmod, "serve_app", lambda *_a, **_k: "http://127.0.0.1:0/")
     monkeypatch.setattr(gmod, "app_port", lambda: 0)
-    html = Map(layout=layout, theme=theme).to_html(app_url="https://example.com/app")
+    html = Map(app_layout=layout, theme=theme).to_html(app_url="https://example.com/app")
     assert f'src="https://example.com/app?{flags}"' in html
 
 
@@ -1014,3 +1168,209 @@ def test_stale_layer_access_raises(m):
     m.remove_layer(layer_id)
     with pytest.raises(ValueError, match="no longer exists"):
         _ = layer.name
+
+
+@pytest.fixture
+def stub_app_server(monkeypatch):
+    """Let ``Map()`` construct without the built app bundle, as on CI."""
+    monkeypatch.setattr(gmod, "serve_app", lambda *_a, **_k: "http://127.0.0.1:0/")
+    monkeypatch.setattr(gmod, "app_port", lambda: 0)
+
+
+def test_layout_is_the_ipywidgets_layout_not_the_app_chrome(stub_app_server):
+    m = Map(app_layout="full")
+    assert isinstance(m.layout, ipywidgets.Layout)
+    assert m.app_layout == "full"
+    # Frontends resolve this state entry to a model, so a string here is what
+    # threw in DOMWidgetView.setLayout.
+    state = m.get_state()
+    assert state["layout"].startswith("IPY_MODEL_")
+    assert state["app_layout"] == "full"
+    m.layout = ipywidgets.Layout(width="50%")
+    assert m.layout.width == "50%"
+
+
+def test_frontend_reads_the_renamed_app_layout_trait():
+    source = (pathlib.Path(gmod.__file__).parent / "_frontend.js").read_text(encoding="utf-8")
+    assert "appQuery((name) => model.get(name))" in source
+    assert 'get("app_layout")' in source
+    assert 'get("layout")' not in source
+
+
+def test_layout_string_is_a_deprecated_alias_for_app_layout(stub_app_server):
+    with pytest.warns(DeprecationWarning, match="app_layout"):
+        m = Map(layout="maponly")
+    assert m.app_layout == "maponly"
+    assert isinstance(m.layout, ipywidgets.Layout)
+
+
+def test_app_layout_defaults_to_embed_without_warning(stub_app_server, recwarn):
+    assert Map().app_layout == "embed"
+    assert not [w for w in recwarn if w.category is DeprecationWarning]
+
+
+def test_conflicting_app_layout_and_layout_string_are_rejected():
+    with pytest.raises(TypeError, match="app_layout"):
+        Map(app_layout="full", layout="embed")
+
+
+@pytest.mark.parametrize("kwargs", [{"app_layout": "sidebar"}, {"layout": "sidebar"}])
+def test_unknown_app_layout_is_rejected(kwargs):
+    with pytest.raises(ValueError, match="app_layout must be one of"), warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        Map(**kwargs)
+
+
+def test_layout_height_sizes_the_map(stub_app_server):
+    assert Map(layout=ipywidgets.Layout(height="100%"), height="500px").height == "100%"
+
+    m = Map(height="500px")
+    assert m.height == "500px"
+    m.layout.height = "100%"
+    assert m.height == "100%"
+    m.layout.height = None  # clearing keeps the last height
+    assert m.height == "100%"
+
+
+def test_replacing_layout_moves_the_height_watcher(stub_app_server):
+    m = Map()
+    old = m.layout
+    m.layout = ipywidgets.Layout(height="300px")
+    assert m.height == "300px"
+    old.height = "111px"
+    assert m.height == "300px"
+    m.layout.height = "222px"
+    assert m.height == "222px"
+
+
+def test_closed_map_stops_following_its_layout(stub_app_server):
+    m = Map(height="500px")
+    layout = m.layout
+    m.close()
+    layout.height = "100%"
+    assert m.height == "500px"
+
+
+def test_map_can_be_closed_twice(stub_app_server):
+    m = Map()
+    m.close()
+    m.close()
+
+
+def test_layout_passed_to_the_constructor_stops_following_on_close(stub_app_server):
+    layout = ipywidgets.Layout(height="100px")
+    m = Map(layout=layout)
+    m.close()
+    layout.height = "5px"
+    assert m.height == "100px"
+
+
+def test_rejected_constructor_does_not_leave_a_layout_widget():
+    before = set(ipywidgets.widgets.widget._instances)
+    with pytest.raises(ValueError, match="app_layout must be one of"):
+        Map(app_layout="sidebar")
+    gc.collect()
+    assert set(ipywidgets.widgets.widget._instances) == before
+
+
+def test_chrome_toggles_default_to_the_app_defaults(stub_app_server, monkeypatch):
+    m = Map()
+    assert (m.toolbar, m.layer_panel, m.style_panel, m.status_bar) == (None,) * 4
+    assert (m.app_layout, m.theme) == ("embed", "light")
+
+
+def test_chrome_toggles_from_arguments_sync_to_the_frontend(stub_app_server, monkeypatch):
+    m = Map(toolbar=False, layer_panel=False, style_panel=True, status_bar=False)
+    state = m.get_state()
+    assert state["toolbar"] is False
+    assert state["layer_panel"] is False
+    assert state["style_panel"] is True
+    assert state["status_bar"] is False
+
+
+def test_chrome_toggles_read_environment_variables(stub_app_server, monkeypatch):
+    monkeypatch.setenv("GEOLIBRE_TOOLBAR", "off")
+    monkeypatch.setenv("GEOLIBRE_LAYER_PANEL", "Hidden")
+    monkeypatch.setenv("GEOLIBRE_STYLE_PANEL", "1")
+    monkeypatch.setenv("GEOLIBRE_APP_LAYOUT", "full")
+    monkeypatch.setenv("GEOLIBRE_THEME", "dark")
+    m = Map()
+    assert (m.toolbar, m.layer_panel, m.style_panel, m.status_bar) == (False, False, True, None)
+    assert (m.app_layout, m.theme) == ("full", "dark")
+
+
+def test_chrome_arguments_win_over_environment_variables(stub_app_server, monkeypatch):
+    monkeypatch.setenv("GEOLIBRE_LAYER_PANEL", "false")
+    monkeypatch.setenv("GEOLIBRE_APP_LAYOUT", "maponly")
+    m = Map(layer_panel=True, app_layout="full")
+    assert m.layer_panel is True
+    assert m.app_layout == "full"
+
+
+def test_unrecognized_chrome_environment_value_warns_and_is_ignored(stub_app_server, monkeypatch):
+    monkeypatch.setenv("GEOLIBRE_STATUS_BAR", "sometimes")
+    with pytest.warns(UserWarning, match="GEOLIBRE_STATUS_BAR"):
+        m = Map()
+    assert m.status_bar is None
+
+
+def test_invalid_layout_environment_variable_is_named(stub_app_server, monkeypatch):
+    monkeypatch.setenv("GEOLIBRE_APP_LAYOUT", "tiny")
+    with pytest.raises(ValueError, match="GEOLIBRE_APP_LAYOUT"):
+        Map()
+
+
+def test_chrome_toggle_rejects_non_bool(stub_app_server, monkeypatch):
+    with pytest.raises(TypeError, match="layer_panel"):
+        Map(layer_panel="no")
+
+
+def test_to_html_carries_the_chrome_toggles(monkeypatch):
+    monkeypatch.setattr(gmod, "serve_app", lambda *_a, **_k: "http://127.0.0.1:0/")
+    monkeypatch.setattr(gmod, "app_port", lambda: 0)
+    html = Map(
+        app_layout="full", toolbar=False, layer_panel=False, style_panel=True, status_bar=None
+    ).to_html(app_url="https://example.com/app")
+    assert (
+        'src="https://example.com/app?embed=1&amp;theme=light&amp;toolbar=hidden'
+        '&amp;layerPanel=hidden&amp;stylePanel=visible"'
+    ) in html
+
+
+def test_render_project_html_rejects_unknown_chrome_keys():
+    with pytest.raises(ValueError, match="unknown chrome keys"):
+        gmod.render_project_html({"layers": []}, chrome={"menus": False})
+
+
+def test_renderer_reads_its_environment_variable(stub_app_server, monkeypatch):
+    assert Map().get_renderer() == "maplibre"
+    monkeypatch.setenv("GEOLIBRE_RENDERER", "Cesium")
+    assert Map().get_renderer() == "cesium"
+    assert Map(renderer="maplibre").get_renderer() == "maplibre"
+
+
+def test_invalid_renderer_environment_variable_is_named(stub_app_server, monkeypatch):
+    monkeypatch.setenv("GEOLIBRE_RENDERER", "leaflet")
+    with pytest.raises(ValueError, match="GEOLIBRE_RENDERER"):
+        Map()
+
+
+def test_chrome_toggle_lists_agree_across_python_js_and_the_app():
+    # The same toggle list lives in three files; adding one in only some of
+    # them would fail silently, so pin them together here.
+    import re
+
+    from geolibre._map_support import CHROME_TOGGLES
+
+    frontend = (pathlib.Path(gmod.__file__).parent / "_frontend.js").read_text(encoding="utf-8")
+    block = re.search(r"export const CHROME_TOGGLES = \{(.*?)\};", frontend, re.S).group(1)
+    js = dict(re.findall(r"(\w+): \"(\w+)\"", block))
+    assert js == {key: param for key, (param, _env) in CHROME_TOGGLES.items()}
+
+    app = pathlib.Path(gmod.__file__).parents[3] / "apps/geolibre-desktop/src/lib/layout-params.ts"
+    if not app.exists():
+        pytest.skip("app sources are not next to this checkout")
+    match = re.search(r"CHROME_TOGGLE_PARAMS = \[(.*?)\]", app.read_text(encoding="utf-8"), re.S)
+    app_params = set(re.findall(r'"(\w+)"', match.group(1)))
+    # The toolbar predates the per-element toggles and has its own param.
+    assert app_params == {param for param, _env in CHROME_TOGGLES.values()} - {"toolbar"}

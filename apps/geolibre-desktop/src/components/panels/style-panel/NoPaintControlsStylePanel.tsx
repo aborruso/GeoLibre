@@ -8,7 +8,8 @@ import { getNetcdfLayerState, NETCDF_IMAGE_SOURCE_KIND } from "../../../lib/netc
 import { NetcdfProfilePanel } from "../NetcdfProfilePanel";
 import { NetcdfSymbologySection } from "../NetcdfSymbologySection";
 import { QuickFiltersSection } from "../QuickFiltersSection";
-import { STYLE_PANEL_ASIDE_CLASS } from "./constants";
+import { STYLE_PANEL_ASIDE_CLASS, STYLE_PANEL_SCROLL_CLASS } from "./constants";
+import { I3sBuildingSection } from "./I3sBuildingSection";
 import { TilesetHeightOffsetSection } from "./TilesetHeightOffsetSection";
 
 interface NoPaintControlsStylePanelProps {
@@ -80,7 +81,7 @@ export function NoPaintControlsStylePanel({
           <PanelRightClose className="h-4 w-4" />
         </Button>
       </div>
-      <ScrollArea className="flex-1">
+      <ScrollArea className={STYLE_PANEL_SCROLL_CLASS}>
         <div className="space-y-4 p-3 pe-5">
           {beforeIdControl}
           {blendModeControl}
@@ -102,6 +103,12 @@ export function NoPaintControlsStylePanel({
             // The height field comes first: it applies on every renderer,
             // while the symbology below only reaches the globe (#3107).
             <>
+              {layer.metadata.i3sKind === "building" ? (
+                <>
+                  <I3sBuildingSection layer={layer} />
+                  <Separator />
+                </>
+              ) : null}
               <TilesetHeightOffsetSection layer={layer} />
               <Separator />
               <p className="text-xs text-muted-foreground">{t("style.tilesetSymbology")}</p>

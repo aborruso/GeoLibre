@@ -19,6 +19,8 @@ To collect supported dataset links from a catalog or other webpage and open seve
 | **File Geodatabase (GDB)** | Opens an Esri file geodatabase (`.gdb` folder) and adds one of its feature classes as a layer. It is read by the local GeoLibre server, so it needs the desktop app. |
 | **Geotagged Photos** | Reads the EXIF GPS tags from a set of photos and places each one on the map as a point with a thumbnail. |
 | **GPX Layer** | Loads a GPX file or URL and splits it into separate waypoint, track, and route layers. |
+| **GeoPDF Layer** | Adds the map frame of a georeferenced PDF (a GeoPDF from Avenza Maps, USGS, QGIS, ArcGIS, or a GeoLibre Print Layout export) as an image layer. See [GeoPDF](#geopdf). |
+| **IndoorGML Layer** | Loads an OGC IndoorGML file or URL: rooms, corridors and doors extruded to their real heights, and the navigation network drawn at its own elevations, all linked to the floor picker. See [IndoorGML buildings](#indoorgml-buildings). |
 | **LandXML Layer** | Loads a LandXML file or URL and imports selected TIN surfaces, horizontal alignments, vertical profile metadata, and survey points. Projected coordinates are reprojected from the selected or embedded source CRS. |
 | **Encoded Polyline** | Loads Google (precision 5) or Valhalla/Mapbox (precision 6) encoded polyline strings from pasted text or uploaded text files. |
 | **MBTiles Layer** | Loads a local MBTiles tile archive. The desktop app reads it from disk; the browser build opens it in memory with SQLite/WASM (sql.js), so it is not kept after a reload. Files over 1 GB are refused in the browser; use the desktop app for those. |
@@ -57,6 +59,23 @@ GeoParquet opens across its variants: 1.0 and 1.1 files (including one carrying 
     KML is read by an in-house parser that keeps the file's own symbology, so styled KML renders the way it does in Google Earth. A file that parser cannot handle falls back to the DuckDB Spatial reader, which loads the geometry without the styling.
 
     KML imports also render `GroundOverlay` images as map overlays (which animate through the Time Slider when they are time-tagged) and show embedded Collada `.dae` models. **Super-Overlays** — the tiled, `NetworkLink`-driven KML that large imagery exports use — are supported too: GeoLibre serves the archive's tiles to the map instead of trying to load the whole pyramid at once.
+
+!!! tip "IMDF indoor venues"
+    An [IMDF](https://docs.ogc.org/cs/20-094/index.html) archive (Indoor Mapping Data Format, the zip of GeoJSON files that Apple Maps and many indoor-mapping tools export) is recognized when you pick or drop its `.zip`, or load it by URL in the Add Vector panel: GeoLibre looks for its `manifest.json` beside a `venue`, `level` or `unit` file. **Load sample data → Dinoseum indoor venue (IMDF)** opens Apple's IMDF sample venue. It opens as a group named after the venue, with one layer per feature type: the venue and footprint outlines, the levels as thin floor slabs, the units (rooms, corridors, stairs, restrooms) extruded and colored by category, and the openings, amenities and occupants. Each feature gets its level's `ordinal` and short name as attributes, so the floors stack in 3D (4 m apart, the lowest floor on the ground) and every layer on a floor is linked to the [floor picker](styling.md#floor-picker). Open-to-below units, the voids of an atrium, are filtered out of the units layer so they do not plug the hole they describe. Localized names are read in the archive's language.
+
+    Openings, amenities and occupants are lines and points, so they are drawn on the ground rather than at their floor's height in a tilted view; pick a floor to see each floor's doors and points of interest in a top-down view.
+
+### IndoorGML buildings
+
+**Add Data → IndoorGML Layer** reads an [OGC IndoorGML](https://www.ogc.org/standards/indoorgml/) 1.0 document (`.gml`), by file or URL, into three layers:
+
+- **cells**: every room, corridor, staircase and door (`CellSpace`, `GeneralSpace`, `TransitionSpace`, `ConnectionSpace`, `AnchorSpace`) as its footprint, extruded from its lowest to its highest point, measured from the lowest point of the building, and colored by kind;
+- **navigation network**: the `Transition` edges, drawn at their own elevations;
+- **navigation nodes**: the `State` points (hidden at first).
+
+Every feature gets a `level` for the [floor picker](styling.md#floor-picker): the storey the file names (InEditor's `storey="2"` description, which may be a range such as `1-2` for a staircase), or else a floor number worked out from the cells' base elevations, with the floor nearest the file's zero as floor 0.
+
+Many IndoorGML files name no coordinate system. When the file has a `srsName` it fills the **Source CRS** field; otherwise enter the EPSG code of the coordinates, or, for a model in a local building frame (metres from an origin), tick **Local coordinates** to place it at the map centre for viewing. **Load sample data → FJK-Haus** opens STEMLab's IndoorGML model of the KIT FZK-Haus (UTM zone 32N).
 
 ## Web services
 
@@ -125,7 +144,7 @@ were rendered before the choice existed and cannot honor it.
 | --- | --- |
 | **LiDAR Layer** | Point-cloud visualization, rendered with deck.gl. |
 | **Gaussian Splatting** | Gaussian splat scenes. |
-| **3D Tiles Layer** | OGC 3D Tiles, restored when reopening a project. Includes a Google Photorealistic 3D Tiles sample that reads `VITE_GOOGLE_MAPS_API_KEY` or `GOOGLE_MAPS_API_KEY` from the runtime environment. |
+| **3D Tiles Layer** | OGC 3D Tiles, restored when reopening a project. Includes a Google Photorealistic 3D Tiles sample that reads `VITE_GOOGLE_MAPS_API_KEY` or `GOOGLE_MAPS_API_KEY` from the runtime environment. Also takes an ArcGIS I3S `.../SceneServer/layers/<n>` URL: 3D Object and Integrated Mesh scene layers, and Building Scene Layers (BIM models), which open on their Overview; the Style panel's **Building** section switches to the **Full model** and turns its disciplines (Architectural, Structural, Electrical, ...) and categories (Walls, Windows, Doors, ...) on and off. The choice is saved with the project. |
 | **Cesium Ion Asset** | Adds a 3D Tiles tileset or imagery from Cesium ion by asset ID, using your Cesium ion token. Cesium engine only; the entry is disabled on the 2D engines. |
 | **CZML Dynamic 3D Scene** | Loads a CZML document of orbits, trajectories, vehicle paths, and other time-varying 3D scenes. Cesium engine only. |
 | **KML / KMZ** | Loads KML or KMZ with native globe styling, overlays, and network links on the Cesium globe, and through the regular KML importer on the 2D engines. |
@@ -136,8 +155,8 @@ were rendered before the choice existed and cannot honor it.
 | Item | Notes |
 | --- | --- |
 | **DuckDB Layer** | Query a DuckDB or DuckDB Spatial source and add the result as a layer, with identify, selection, and attribute table support. |
-| **PostgreSQL Layer** | Add a layer from a PostgreSQL/PostGIS connection (desktop app, served through a local tile server). |
-| **SQL Server Layer** | Add a spatial table from SQL Server or Azure SQL (desktop app). |
+| **PostgreSQL Layer** | Add a layer from a PostgreSQL/PostGIS connection (desktop app). **Vector tiles** serve a table of any size read-only through a local tile server; an **Editable layer** loads every feature, up to 1,000,000 by default. Set `GEOLIBRE_DB_MAX_FEATURES` on the processing server to change that limit. |
+| **SQL Server Layer** | Add a spatial table from SQL Server or Azure SQL (desktop app), as an editable layer of up to 1,000,000 features by default (`GEOLIBRE_DB_MAX_FEATURES`). |
 | **Apache Iceberg Layer** | Read an Iceberg table through DuckDB and add its spatial column as a layer. |
 
 ## Drag and drop
@@ -148,6 +167,17 @@ Drag a vector file (GeoJSON, zipped Shapefile, KMZ, and similar) or a GeoTIFF/CO
 - **LAS, LAZ, and COPC** point clouds load into the LiDAR control; a LAS 1.4 file the viewer cannot read whole is converted to COPC first.
 - **Geotagged photos** (JPEG, PNG, WebP, HEIC) become a point layer placed from their EXIF GPS tags.
 - A single **`.geolibre.json`** project file opens as the current project.
+- A **PDF** opens the GeoPDF form with the file already chosen, so you can pick its page and layers. See [GeoPDF](#geopdf).
+
+## GeoPDF
+
+**Add Data → GeoPDF Layer** (or dropping a `.pdf` on the map, or loading one with `?data=`) reads a georeferenced PDF and adds its map frame as an image layer, placed by the coordinates the PDF carries. The image is cut to the frame (its neatline), so a title, legend, or margin outside the frame stays off the map; anything the sheet draws inside the frame, such as an inset legend, comes along. The page renders with a transparent background, so a PDF layer you keep on its own overlays the map instead of hiding it. Drop one PDF at a time: when several are dropped together, the form opens the first and lists the others.
+
+- **PDF layers to include** lists the PDF's layers (its optional content groups) when it has any, ticked the way the PDF opens. Untick a layer to leave it out of the image. The choice is made when the layer is added; to change it, add the PDF again.
+- **Page** appears when more than one page is georeferenced.
+- The georeference must be in the ISO 32000 geospatial format, which GDAL, QGIS, ArcGIS, Avenza Maps, and GeoLibre's own [Print Layout](print-layout.md) PDF exports write. The older OGC "LGIDict" encoding and encrypted PDFs are not supported.
+- The PDF's coordinate system is read from its EPSG code (with the datum shift GeoLibre's EPSG tables carry), or from its WKT when there is no code. A frame that the map's Web Mercator would bend between its corners (a large latitude/longitude sheet, say) is reprojected into Web Mercator first, so its interior lands in place too.
+- The frame is rendered at up to 4096 pixels on its longest side and saved in the project.
 
 ## The Browser panel
 

@@ -22,9 +22,13 @@ import {
 import { matchLayerStyleEntry, type LayerStyleFileEntry } from "../layer-style-file";
 import { applyJoinsToLayer, cascadeLayerJoinRefresh } from "../joins";
 import { normalizeLayerDescriptiveMetadata } from "../layer-descriptive-metadata";
+import {
+  assertImportedDocumentCopiesAvailable,
+  rebaseImportedDocumentLayer,
+} from "../imported-document-paths";
 import { withRasterSourceDefaults } from "../raster-source-defaults";
 import { scrubPrintLayoutForRemovedLayers } from "../print-layout-config";
-import { identifyStateWithoutLayers } from "./session-slice";
+import { comparePinWithoutLayers, identifyStateWithoutLayers } from "./session-slice";
 import {
   DEFAULT_LAYER_STYLE,
   shouldUseTiledRendering,
@@ -35,21 +39,28 @@ import {
   type LayerJoin,
   type LayerDescriptiveMetadata,
   type LayerPopupConfig,
+  type LayerLevelFilter,
   type LayerQuickFilter,
   type LayerStyle,
+  type LevelFilterMode,
+  type LayerDerivation,
   type LayerVirtualField,
 } from "../types";
 import { featureCollectionToGeoArrow, type GeoArrowBatch } from "../geoarrow";
+import { registerVectorDataset } from "../vector-dataset-store";
+import { sameLevelLink, selectLevel } from "../level-filter";
+import { resolveLayerTileAddress } from "../tile-address";
 import { hasSimpleStyleProperties } from "../vector-color";
 import {
   cascadeJoinRefreshForRemoved,
   scrubSecondaryPaneLayerVisibility,
   scrubStorymapLayerRefs,
+  scrubAttributeTableDrafts,
 } from "./layer-removal";
 import type { SliceCreator } from "./types";
 
 /**
- * The layer types {@link AppState.addTileLayer} accepts. Each renders through
+ * The layer types `AppState.addTileLayer` accepts. Each renders through
  * the raster tile path, which is why the layer's `source.type` is always
  * `"raster"`.
  */
@@ -60,7 +71,16 @@ const RASTER_TILE_LAYER_TYPES: ReadonlySet<string> = new Set<
 export interface LayersSlice {
   layers: GeoLibreLayer[];
 
-  addLayer: (layer: GeoLibreLayer, beforeLayerId?: string | null) => void;
+  /**
+   * Add a layer, before `beforeLayerId` or on top. A name taken from the
+   * layer's local file name is numbered when another layer already has it,
+   * unless `options.keepName` says the name is the one a project saved.
+   */
+  addLayer: (
+    layer: GeoLibreLayer,
+    beforeLayerId?: string | null,
+    options?: { keepName?: boolean },
+  ) => void;
   removeLayer: (id: string) => void;
   updateLayer: (id: string, patch: Partial<GeoLibreLayer>) => void;
   setLayerVisibility: (id: string, visible: boolean) => void;
@@ -155,8 +175,39 @@ export interface LayersSlice {
   setLayerQuickFilters: (id: string, filters: LayerQuickFilter[]) => void;
   /** Set or clear the project-persisted expression filter for a layer. */
   setLayerFilterExpression: (id: string, expression: unknown[] | null) => void;
+  /**
+   * Link a layer to the floor picker (issue #3341), or unlink it with `null`.
+   * Linking a layer draws every floor until a floor is chosen.
+   */
+  setLayerLevelFilter: (id: string, filter: LayerLevelFilter | null) => void;
+  /**
+   * Choose a floor in the floor picker: every linked layer is narrowed to
+   * `level` (`null` for every floor) under `mode`, in one update, with the
+   * matching values resolved from each layer's own features.
+   */
+  setLevelSelection: (level: string | null, mode: LevelFilterMode) => void;
+  /**
+   * Write floor picker links the picker re-resolved on its own (values missing
+   * from a saved project, or data that changed). Not a user edit: the project
+   * stays clean and, called through `withoutHistory`, no undo step is added.
+   */
+  reconcileLevelLinks: (updates: { id: string; levelFilter: LayerLevelFilter }[]) => void;
   reorderLayer: (id: string, direction: "up" | "down") => void;
   moveLayer: (id: string, targetIndex: number) => void;
+  /**
+   * Rearrange layers into `ids` order (store order: bottom first) in one
+   * update. The listed layers take the positions they already occupy between
+   * them, and layers left out of `ids` are not reordered by that step; unknown
+   * and repeated ids are ignored. Group members are then pulled back into one
+   * contiguous block per group, anchored at the group's bottom-most member.
+   * Contiguity wins over `ids`: a group member listed apart from its group
+   * ends up in the group's block, and an unlisted layer between two members
+   * of one group moves out of the way. One `set()`, so it records at most one
+   * undo step; call it
+   * through `withoutHistory` when the order is not the user's own edit (an
+   * import placing the layers it added).
+   */
+  applyLayerOrder: (ids: readonly string[]) => void;
   moveLayersRelative: (
     layerIds: string[],
     targetLayerId: string,
@@ -167,7 +218,12 @@ export interface LayersSlice {
     geojson: FeatureCollection,
     sourcePath?: string,
     beforeLayerId?: string | null,
-    extra?: { geoarrow?: GeoArrowBatch; metadata?: Record<string, unknown> },
+    extra?: {
+      geoarrow?: GeoArrowBatch;
+      datasetId?: string;
+      metadata?: Record<string, unknown>;
+      derivation?: LayerDerivation;
+    },
   ) => string;
   /**
    * Add a georeferenced image overlay (a MapLibre `image` source rendered as a
@@ -218,9 +274,12 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
   layers: [],
   copiedLayerStyle: null,
 
-  addLayer: (inputLayer, beforeLayerId = null) =>
+  addLayer: (inputLayer, beforeLayerId = null, options) =>
     set((s) => {
-      let layer = withRasterSourceDefaults(inputLayer);
+      assertImportedDocumentCopiesAvailable([inputLayer], s.nativeDocumentCopyError);
+      let layer = withRasterSourceDefaults(
+        rebaseImportedDocumentLayer(inputLayer, s.nativeDocumentCopyRoot),
+      );
       const layers = [...s.layers];
       // Plugin source identifiers (for example pmtiles://) are not local files.
       const { sourcePath } = layer;
@@ -230,7 +289,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       // Only filename-derived names are deduplicated; an explicit name (an
       // embedded document title, a tool output label, a user-typed name)
       // is kept as supplied.
-      if (localSource && isSourceDerivedLayerName(layer.name, sourcePath)) {
+      if (localSource && !options?.keepName && isSourceDerivedLayerName(layer.name, sourcePath)) {
         layer = {
           ...layer,
           name: uniqueImportedLayerName(
@@ -250,7 +309,7 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
         layers.push(layerWithBeforeId);
       }
       return {
-        layers,
+        layers: normalizeGroupContiguity(layers),
         selectedLayerId: layer.id,
         isDirty: true,
       };
@@ -283,14 +342,18 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       selectedFeatureId: s.selectedLayerId === id ? null : s.selectedFeatureId,
       selectedFeatureIds: s.selectedLayerId === id ? [] : s.selectedFeatureIds,
       ...identifyStateWithoutLayers(s, new Set([id])),
+      comparePin: comparePinWithoutLayers(s, new Set([id])),
       ui: {
         ...s.ui,
+        attributeTableDrafts: scrubAttributeTableDrafts(s.ui.attributeTableDrafts, id),
         selectByExpressionLayerId:
           s.ui.selectByExpressionLayerId === id ? null : s.ui.selectByExpressionLayerId,
         selectByLocationLayerId:
           s.ui.selectByLocationLayerId === id ? null : s.ui.selectByLocationLayerId,
         loadEditorFeaturesLayerId:
           s.ui.loadEditorFeaturesLayerId === id ? null : s.ui.loadEditorFeaturesLayerId,
+        perFeatureExportLayerId:
+          s.ui.perFeatureExportLayerId === id ? null : s.ui.perFeatureExportLayerId,
       },
       isDirty: true,
     })),
@@ -299,9 +362,11 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
     set((s) => {
       let layers = s.layers.map((l) => {
         if (l.id !== id) return l;
-        const updated = { ...l, ...patch };
-        // If a patch explicitly replaces geojson but does not explicitly supply geoarrow,
-        // clear the existing GeoArrow batch to avoid retaining stale geometry.
+        const merged = { ...l, ...patch };
+        assertImportedDocumentCopiesAvailable([merged], s.nativeDocumentCopyError);
+        const updated = rebaseImportedDocumentLayer(merged, s.nativeDocumentCopyRoot);
+        // If a patch explicitly replaces geojson without supplying a replacement
+        // binary batch or dataset handle, clear both to avoid stale geometry.
         if (patch.geojson !== undefined && !("geoarrow" in patch)) {
           delete updated.geoarrow;
         } else if ("geoarrow" in patch) {
@@ -309,6 +374,15 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
             delete updated.geoarrow;
           } else {
             updated.geoarrow = patch.geoarrow;
+          }
+        }
+        if (patch.geojson !== undefined && !("datasetId" in patch)) {
+          delete updated.datasetId;
+        } else if ("datasetId" in patch) {
+          if (patch.datasetId === null || patch.datasetId === undefined) {
+            delete updated.datasetId;
+          } else {
+            updated.datasetId = patch.datasetId;
           }
         }
         return updated;
@@ -371,6 +445,33 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
   setLayerFilterExpression: (id, expression) =>
     get().updateLayer(id, { filterExpression: expression ?? undefined }),
 
+  setLayerLevelFilter: (id, filter) => get().updateLayer(id, { levelFilter: filter ?? undefined }),
+
+  setLevelSelection: (level, mode) =>
+    set((s) => {
+      let changed = false;
+      const layers = s.layers.map((layer) => {
+        if (!layer.levelFilter) return layer;
+        const next = selectLevel(layer.levelFilter, layer.geojson?.features, level, mode);
+        // Re-clicking the floor already shown is not an edit.
+        if (sameLevelLink(layer.levelFilter, next)) return layer;
+        changed = true;
+        return { ...layer, levelFilter: next };
+      });
+      return changed ? { layers, isDirty: true } : {};
+    }),
+
+  reconcileLevelLinks: (updates) =>
+    set((s) => {
+      if (updates.length === 0) return {};
+      const byId = new Map(updates.map((update) => [update.id, update.levelFilter]));
+      return {
+        layers: s.layers.map((layer) =>
+          byId.has(layer.id) ? { ...layer, levelFilter: byId.get(layer.id) } : layer,
+        ),
+      };
+    }),
+
   setLayerVisibility: (id, visible) => get().updateLayer(id, { visible }),
 
   setLayerOpacity: (id, opacity) => get().updateLayer(id, { opacity }),
@@ -428,12 +529,32 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
     set((s) => {
       const idx = s.layers.findIndex((l) => l.id === id);
       if (idx < 0) return s;
-      const target = direction === "up" ? idx + 1 : idx - 1;
-      if (target < 0 || target >= s.layers.length) return s;
+      const step = direction === "up" ? 1 : -1;
+      const adjIdx = idx + step;
+      if (adjIdx < 0 || adjIdx >= s.layers.length) return s;
+      const moving = s.layers[idx];
+      const adjacent = s.layers[adjIdx];
+      // When moving toward a different group, skip past the entire contiguous
+      // block of that group instead of stepping inside it (which normalization
+      // would undo). Moves within the same group remain single-step.
+      let target = adjIdx;
+      if (adjacent.groupId && adjacent.groupId !== moving.groupId) {
+        while (
+          target + step >= 0 &&
+          target + step < s.layers.length &&
+          s.layers[target + step].groupId === adjacent.groupId
+        ) {
+          target += step;
+        }
+      }
       const next = [...s.layers];
       const [item] = next.splice(idx, 1);
       next.splice(target, 0, item);
-      return { layers: next, isDirty: true };
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((layer, index) => layer.id === s.layers[index]?.id)) {
+        return s;
+      }
+      return { layers: normalized, isDirty: true };
     }),
 
   moveLayer: (id, targetIndex) =>
@@ -444,10 +565,35 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       const [layer] = next.splice(currentIndex, 1);
       const nextIndex = Math.min(Math.max(targetIndex, 0), next.length);
       next.splice(nextIndex, 0, layer);
-      if (next.every((item, index) => item.id === s.layers[index]?.id)) {
+      // Moving a group member out of its block would split the group; pull its
+      // members back together as every other reorder does.
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((item, index) => item.id === s.layers[index]?.id)) {
         return s;
       }
-      return { layers: next, isDirty: true };
+      return { layers: normalized, isDirty: true };
+    }),
+
+  applyLayerOrder: (ids) =>
+    set((s) => {
+      const indexById = new Map(s.layers.map((layer, index) => [layer.id, index]));
+      const listed: number[] = [];
+      const seen = new Set<string>();
+      for (const id of ids) {
+        const index = indexById.get(id);
+        if (index === undefined || seen.has(id)) continue;
+        seen.add(id);
+        listed.push(index);
+      }
+      // The slots the listed layers hold now, filled bottom-up in `ids` order.
+      const slots = [...listed].sort((a, b) => a - b);
+      const next = [...s.layers];
+      slots.forEach((slot, position) => {
+        next[slot] = s.layers[listed[position]];
+      });
+      const normalized = normalizeGroupContiguity(next);
+      if (normalized.every((layer, index) => layer.id === s.layers[index]?.id)) return s;
+      return { layers: normalized, isDirty: true };
     }),
 
   moveLayersRelative: (layerIds, targetLayerId, position) =>
@@ -482,12 +628,18 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
 
   addGeoJsonLayer: (name, geojson, sourcePath, beforeLayerId = null, extra) => {
     const id = uuidv4();
-    // GeoJSON remains authoritative for editing. The optional batch adds
-    // coordinate storage; it does not reduce the memory held by this layer.
-    let geoarrow = extra?.geoarrow;
-    if (!geoarrow && shouldUseTiledRendering(geojson)) {
+    // Large layers automatically pack into a columnar GeoArrowBatch held in the
+    // out-of-store registry so Zustand and undo snapshots hold only a lightweight
+    // `datasetId` handle. Callers that explicitly pass `extra.geoarrow` keep it
+    // inline for backward compatibility.
+    const geoarrow = extra?.geoarrow;
+    let datasetId = extra?.datasetId;
+    if (!geoarrow && !datasetId && shouldUseTiledRendering(geojson)) {
       try {
-        geoarrow = featureCollectionToGeoArrow(geojson) ?? undefined;
+        const batch = featureCollectionToGeoArrow(geojson, { columnar: true });
+        if (batch) {
+          datasetId = registerVectorDataset(batch);
+        }
       } catch (err) {
         console.warn("[GeoLibre] GeoArrow batch conversion failed; falling back to GeoJSON", err);
       }
@@ -511,6 +663,8 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
       metadata: { ...extra?.metadata },
       geojson,
       ...(geoarrow ? { geoarrow } : {}),
+      ...(datasetId ? { datasetId } : {}),
+      ...(extra?.derivation ? { derivation: extra.derivation } : {}),
       sourcePath,
     };
     get().addLayer(layer, beforeLayerId);
@@ -568,6 +722,9 @@ export const createLayersSlice: SliceCreator<LayersSlice> = (set, get) => ({
     if (tiles.length === 0) {
       throw new Error("addTileLayer requires at least one non-empty tile URL template.");
     }
+    // {-y} is accepted on XYZ templates. Reject a template that names both
+    // row tokens before the layer is stored.
+    resolveLayerTileAddress({ type, source: { scheme: options.scheme } }, tiles);
     // MapLibre's addSource throws synchronously when maxzoom < minzoom, and
     // syncRasterTileLayer does not catch it, which would strand a layer in
     // the store with no rendered source. Reject the bad range up front.

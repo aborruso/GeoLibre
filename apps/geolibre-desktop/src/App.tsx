@@ -5,10 +5,13 @@ import { useCallback, useState } from "react";
 import { DesktopShell } from "./components/layout/DesktopShell";
 import { NotificationRegion } from "./components/layout/NotificationRegion";
 import { OnboardingDialog } from "./components/layout/OnboardingDialog";
+import { RegionalBasemapPrompt } from "./components/layout/RegionalBasemapPrompt";
 import { UpdateNotificationModal } from "./components/layout/UpdateNotificationModal";
 import { useDesktopSettingsPersistence } from "./hooks/useDesktopSettings";
+import { useEditOutboxRunner } from "./hooks/useEditOutboxRunner";
 import "./lib/s3-signer-setup";
 import { useLayoutOptions } from "./hooks/useLayoutOptions";
+import { useMapCrsUrl } from "./hooks/useMapCrsUrl";
 import { useProjectUrlLoader } from "./hooks/useProjectUrlLoader";
 import { useDataUrlLoader } from "./hooks/useDataUrlLoader";
 import { useStacUrlLoader } from "./hooks/useStacUrlLoader";
@@ -25,6 +28,7 @@ import { useStartupUpdateCheck } from "./hooks/useStartupUpdateCheck";
 import { useStartupProject } from "./hooks/useStartupProject";
 import { useThemeMode } from "./hooks/useThemeMode";
 import { useThemeScheme } from "./hooks/useThemeScheme";
+import { useGroupDeploymentPolicy } from "./hooks/useGroupDeploymentPolicy";
 import { useUiProfileBootstrap } from "./hooks/useUiProfileBootstrap";
 import { useUndoRedoShortcuts } from "./hooks/useUndoRedoShortcuts";
 import { useWhiteboxToolUrl } from "./hooks/useWhiteboxToolUrl";
@@ -52,11 +56,14 @@ export default function App() {
   const dataUrlLoadState = useDataUrlLoader(mapAppAPI);
   useStacUrlLoader(mapAppAPI, layoutOptions.viewer);
   const { showOnboarding, dismissOnboarding } = useUiProfileBootstrap();
+  useGroupDeploymentPolicy();
   const { pending: pendingUpdate, remindLater, skipVersion } = useStartupUpdateCheck();
   useDesktopSettingsPersistence();
   useThemeScheme();
   useRecentProjectsPersistence();
-  const { restoring: restoringStartupProject } = useStartupProject();
+  const { restoring: restoringStartupProject, settled: startupProjectSettled } =
+    useStartupProject();
+  useMapCrsUrl();
   useStyleLibraryPersistence();
   useStartupLayerStyles();
   useLayerLibraryPersistence();
@@ -65,6 +72,7 @@ export default function App() {
   useUndoRedoShortcuts();
   useBeforeUnloadGuard();
   useWhiteboxToolUrl();
+  useEditOutboxRunner();
   return (
     <DirectionProvider dir={languageDirection(i18n.language)}>
       {restoringStartupProject ? (
@@ -85,12 +93,16 @@ export default function App() {
             layoutOptions={layoutOptions}
             projectUrlLoadState={projectUrlLoadState}
             dataUrlLoadState={dataUrlLoadState}
+            startupProjectSettled={startupProjectSettled}
             mapAppAPI={mapAppAPI}
             themeMode={themeMode}
             onToggleThemeMode={toggleThemeMode}
             onMapReady={handleMapReady}
           />
           <OnboardingDialog open={showOnboarding} onClose={dismissOnboarding} />
+          {/* Asks before an opened project's regional basemap (tiles from
+              mainland China) loads; the default basemap shows meanwhile. */}
+          <RegionalBasemapPrompt />
         </>
       )}
       {/* Mounted once, outside the startup-restore branch, so a failure raised

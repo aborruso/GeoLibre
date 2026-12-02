@@ -1,7 +1,8 @@
+export { canEditLayerGeometry, SKETCHES_SOURCE_KIND } from "../geo-editor-state";
+import { jsonEqual } from "./geo-editor-sketch-attributes";
+import { isInternalEditorProperty } from "./geo-editor-view-import";
 import {
   editorTrackingFieldNames,
-  isDuckDBQueryLayer,
-  SQL_QUERY_SOURCE_KIND,
   stampFeaturePropertiesEditorTracking,
   type EditorTrackingConfig,
   type GeoLibreLayer,
@@ -13,9 +14,6 @@ import type { Feature, FeatureCollection, Geometry, MultiLineString, Position } 
  * Geoman/MapLibre runtime imports in `maplibre-geo-editor.ts` so they can be
  * unit-tested under Node without a browser environment.
  */
-
-/** Metadata `sourceKind` marking the GeoEditor's own "Sketches" layer. */
-export const SKETCHES_SOURCE_KIND = "geoeditor-sketches";
 
 /**
  * Transient feature-key tag written into a feature's `properties` while it is
@@ -29,47 +27,6 @@ export const SKETCHES_SOURCE_KIND = "geoeditor-sketches";
  * this name must stay unusual enough that real data never uses it.
  */
 export const GEOMETRY_EDIT_FID_PROPERTY = "__geolibre_fid";
-
-/**
- * Whether a layer's geometry can be edited in place. Only geojson-mode vector
- * layers qualify ("vector-tiles" / DuckDB-tiles layers do not). DuckDB query
- * layers are excluded and must be materialized to an editable GeoJSON copy
- * first. Add-Vector-Layer geojson-mode layers ARE included: their features live
- * in a MapLibre GeoJSON source and are read back (via the caller's
- * `ensureLayerGeojsonFromSource`) before editing begins.
- *
- * @param layer The candidate layer, or undefined.
- * @returns True when the layer's geometry can be edited in place.
- */
-export function canEditLayerGeometry(layer: GeoLibreLayer | undefined): boolean {
-  if (!layer) return false;
-  if (layer.capabilities?.update === false) return false;
-  // Only geojson-mode vector layers; "vector-tiles" (DuckDB tiles) are excluded.
-  if (layer.type !== "geojson") return false;
-  if (isDuckDBQueryLayer(layer)) return false;
-  if (layer.metadata.sourceKind === SKETCHES_SOURCE_KIND) return false;
-  // A query result is derived, not writable: refresh re-runs the stored SQL
-  // and would overwrite any in-place edits. Load a copy into the editor (or
-  // export) to edit the features.
-  if (layer.metadata.sourceKind === SQL_QUERY_SOURCE_KIND) return false;
-
-  if (layer.metadata.externalNativeLayer === true) {
-    // Externally-rendered layers are only editable when they are Add-Vector-Layer
-    // geojson-mode layers, whose features live in a MapLibre GeoJSON source that
-    // can be read and written back. Require a usable source id (a non-empty
-    // string), otherwise there is nothing to hydrate from or write back to.
-    const sourceIds = layer.metadata.sourceIds;
-    return (
-      layer.metadata.sourceKind === "maplibre-gl-vector" &&
-      Array.isArray(sourceIds) &&
-      typeof sourceIds[0] === "string" &&
-      sourceIds[0].length > 0
-    );
-  }
-
-  // Plain in-memory geojson layers carry their features in `layer.geojson`.
-  return Array.isArray(layer.geojson?.features);
-}
 
 /** Allocator that hands out unique string ids, skipping ones already taken. */
 function makeIdAllocator(): { take: (preferred?: unknown) => string } {
@@ -358,6 +315,8 @@ export type NewEditedFeatureKind = "drawn" | "copied";
 
 /** Optional inputs to {@link reconcileEditedFeatures}. */
 export interface ReconcileEditedFeaturesOptions {
+  /** Public form fields whose editor values may replace the original attributes. */
+  editableFields?: ReadonlySet<string>;
   /** Original ids from {@link captureEditedFeatureIds}, restored on loaded features. */
   originalIds?: EditedFeatureIds;
   /**
@@ -499,16 +458,26 @@ export function reconcileEditedFeatures(
       } else {
         properties = withoutEditorProperties(rawProps);
       }
+      let attributesChanged = false;
+      if (restored !== undefined && options.editableFields && rawProps) {
+        for (const name of options.editableFields) {
+          if (!Object.hasOwn(rawProps, name)) continue;
+          const value = rawProps[name];
+          if (JSON.stringify(restored?.[name]) !== JSON.stringify(value)) attributesChanged = true;
+          properties = { ...properties, [name]: value };
+        }
+      }
       if (options.prepareNewFeature && (restored === undefined || copied)) {
         properties = options.prepareNewFeature(properties, copied ? "copied" : "drawn");
       }
       if (tracking) {
-        const action = editTrackingAction(
-          tag == null ? undefined : String(tag),
-          restored !== undefined && !copied,
-          feature.geometry,
-          tracking.originalGeometries,
-        );
+        const action =
+          editTrackingAction(
+            tag == null ? undefined : String(tag),
+            restored !== undefined && !copied,
+            feature.geometry,
+            tracking.originalGeometries,
+          ) ?? (attributesChanged ? "update" : null);
         // A feature copied from a tracked one arrives carrying the original's
         // creation stamp — the session loads the layer's features with their
         // tracking columns. `"create"` is authoritative for exactly this reason,
@@ -605,7 +574,19 @@ export function applySyncedEditorTracking(
       }
 
       const carried = carryForwardTrackingFields(feature.properties, prior.properties, fields);
-      if (canonicalGeometryKey(feature.geometry) === canonicalGeometryKey(prior.geometry)) {
+      const publicProperties = (properties: Feature["properties"]) =>
+        Object.fromEntries(
+          Object.entries(properties ?? {}).filter(
+            ([name]) =>
+              !fields.includes(name) &&
+              !isInternalEditorProperty(name) &&
+              name !== GEOMETRY_EDIT_FID_PROPERTY,
+          ),
+        );
+      if (
+        canonicalGeometryKey(feature.geometry) === canonicalGeometryKey(prior.geometry) &&
+        jsonEqual(publicProperties(feature.properties), publicProperties(prior.properties))
+      ) {
         // Untouched: keep whatever it was already stamped with.
         return carried === feature.properties ? feature : { ...feature, properties: carried };
       }
@@ -779,4 +760,51 @@ export function removeMultiLineStringVertex(
     .map((part, index) => (index === partIndex ? part.filter((_, i) => i !== vertexIndex) : part))
     .filter((part) => part.length >= 2);
   return coordinates.length > 0 ? { ...geometry, coordinates } : null;
+}
+
+/** Web Mercator's latitude limit, past which a latitude has no Mercator y. */
+const MERCATOR_MAX_LATITUDE = 85.051129;
+
+/**
+ * The midpoint of one edge, where Geoman puts the edge's "add a vertex here"
+ * marker. MapLibre lays an edge out as a straight line in Web Mercator (on the
+ * globe too, where it bends that Mercator line onto the sphere), so the
+ * midpoint is taken there: the longitudes averaged and the latitude halfway
+ * along the Mercator y axis.
+ *
+ * Geoman itself averages the two ends' screen positions and unprojects that.
+ * It computes every marker once, at the camera of the moment, and never again
+ * on zoom or pan. On a globe, or for an end off screen or behind the globe,
+ * that screen midpoint lands far from the edge, so the markers were strewn
+ * over the map wherever an edit started zoomed out (#3382). This depends on
+ * the coordinates alone.
+ *
+ * MapLibre clamps a latitude beyond Mercator's limit to the limit, so an edge
+ * with one end past it is drawn to the clamped point and its midpoint is taken
+ * between the clamped ends. An edge with both ends past it (Antarctica's ring
+ * along -90) has no drawn length to sit on, so it takes the plain latitude
+ * average, which keeps the marker on the edge's own parallel.
+ *
+ * When both ends carry an elevation the midpoint gets their average, so a
+ * vertex inserted there keeps the edge's elevation profile.
+ *
+ * @param start - The edge's first vertex, `[lng, lat, elevation?]`.
+ * @param end - The edge's second vertex, `[lng, lat, elevation?]`.
+ * @returns The midpoint as `[lng, lat]`, or `[lng, lat, elevation]` when both
+ *   ends have an elevation.
+ */
+export function mercatorSegmentMidpoint(start: Position, end: Position): Position {
+  const lng = (start[0] + end[0]) / 2;
+  const elevation =
+    typeof start[2] === "number" && typeof end[2] === "number" ? [(start[2] + end[2]) / 2] : [];
+  const beyond = (lat: number) => Math.abs(lat) > MERCATOR_MAX_LATITUDE;
+  if (beyond(start[1]) && beyond(end[1])) {
+    return [lng, (start[1] + end[1]) / 2, ...elevation];
+  }
+  const toY = (lat: number) => {
+    const clamped = Math.max(-MERCATOR_MAX_LATITUDE, Math.min(MERCATOR_MAX_LATITUDE, lat));
+    return Math.log(Math.tan(Math.PI / 4 + (clamped * Math.PI) / 360));
+  };
+  const y = (toY(start[1]) + toY(end[1])) / 2;
+  return [lng, (Math.atan(Math.sinh(y)) * 180) / Math.PI, ...elevation];
 }

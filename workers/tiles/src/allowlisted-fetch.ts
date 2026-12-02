@@ -11,7 +11,9 @@ export const HDX_CKAN_SEARCH_UPSTREAM = "https://data.humdata.org/api/3/action/p
 // Prefer the reachable `z` backend instead of the round-robin hostname:
 // requests from Cloudflare's edge currently receive a synthetic 521 from the
 // latter. A second explicitly allowlisted public instance handles transient
-// overloads without turning the route into an open proxy.
+// overloads without turning the route into an open proxy. Each instance sees
+// the queried area, so add one only after reviewing who operates it, and
+// record its operator in the network endpoints docs page.
 export const OVERPASS_API_UPSTREAM = "https://z.overpass-api.de/api/interpreter";
 export const OVERPASS_API_FALLBACK_UPSTREAM = "https://overpass.private.coffee/api/interpreter";
 export const OPEN_SKY_STATES_UPSTREAM = "https://opensky-network.org/api/states/all";
@@ -84,7 +86,6 @@ export const TILES_ALLOWED_URL_PREFIXES = [
   "https://data.texas.gov/api/views/",
   "https://source.coop/",
   "https://build.protomaps.com/",
-  "https://planetarymaps.usgs.gov/",
   "https://celestrak.org/NORAD/elements/gp.php",
   "https://celestrak.org/NORAD/elements/supplemental/sup-gp.php",
   "https://ll.thespacedevs.com/2.3.0/launches/",
@@ -118,6 +119,7 @@ export function isAllowedTilesUpstreamUrl(url: string): boolean {
   try {
     const parsed = new URL(url);
     if (parsed.protocol !== "https:") return false;
+    if (parsed.username || parsed.password) return false;
     const candidate = `${parsed.origin}${parsed.pathname}`;
     return TILES_ALLOWED_URL_PREFIXES.some((prefix) =>
       prefix.endsWith("/") ? candidate.startsWith(prefix) : candidate === prefix,
@@ -152,6 +154,7 @@ export async function fetchAllowlistedUpstream(
     if (!location) {
       return response;
     }
+    await response.body?.cancel().catch(() => {});
     const next = new URL(location, target).toString();
     if (!isAllowedTilesUpstreamUrl(next)) {
       throw new Error(`Refused redirect to non-allowlisted upstream: ${next}`);

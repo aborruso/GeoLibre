@@ -1,6 +1,11 @@
 import assert from "node:assert/strict";
-import { describe, it } from "node:test";
-import { DEFAULT_LAYER_STYLE, type GeoLibreLayer } from "@geolibre/core";
+import { afterEach, describe, it } from "node:test";
+import {
+  DEFAULT_LAYER_STYLE,
+  geodesicDistance,
+  setActiveEllipsoidId,
+  type GeoLibreLayer,
+} from "@geolibre/core";
 import {
   type ProcessingAlgorithm,
   type ResultLayerOptions,
@@ -17,6 +22,12 @@ import {
   kernelDensityTool,
   localMoransITool,
 } from "@geolibre/processing";
+import {
+  buildNeighbors,
+  meanNearestNeighborDistance,
+  spaceTimeCubeSteps,
+  timestampResolutionMs,
+} from "../packages/processing/src/statistics-tools";
 import type { Feature, FeatureCollection, Point } from "geojson";
 
 /** Build a point layer from [lon, lat, properties] tuples. */
@@ -88,11 +99,16 @@ describe("statistics tools registry", () => {
     assert.deepEqual(STATISTICS_TOOLS.map((t) => t.id).sort(), [
       "average-nearest-neighbor",
       "composite-score",
+      "dbscan",
       "emerging-hot-spot",
       "getis-ord-gi",
       "global-morans-i",
+      "gwr",
+      "hdbscan",
       "kernel-density",
+      "kriging-diagnostics",
       "local-morans-i",
+      "ols-regression",
     ]);
   });
 
@@ -191,6 +207,197 @@ describe("local Moran's I (LISA)", () => {
       assert.ok((f.properties?.["v_lisa_I"] as number) > 0);
     }
   });
+
+  it("finds a polygon's neighbors from its area centroid, not its vertex mean", () => {
+    // A 10° square whose east edge is drawn with 201 vertices: the mean of its
+    // vertices sits near that edge (9.9, 5), its centroid at (5, 5). Its nearest
+    // neighbor is R (west, centre -1.5) from the centroid, but Q (east, centre
+    // 13) from the vertex mean.
+    const square = (x0: number, y0: number, x1: number, y1: number) => [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ];
+    const east = Array.from({ length: 199 }, (_, i) => [10, 0.05 * (i + 1)]);
+    const p = [[0, 0], [10, 0], ...east, [10, 10], [0, 10], [0, 0]];
+    const polygons: Array<[number[][], number]> = [
+      [p, 10],
+      [square(-2, 4.5, -1, 5.5), 10], // R
+      [square(12.5, 4.5, 13.5, 5.5), 0], // Q
+      [square(4.5, 39.5, 5.5, 40.5), 0],
+    ];
+    const layer = pointLayer([]);
+    layer.geojson = {
+      type: "FeatureCollection",
+      features: polygons.map(([ring, v], i) => ({
+        type: "Feature",
+        properties: { v, i },
+        geometry: { type: "Polygon", coordinates: [ring] },
+      })),
+    };
+    const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+    const square10 = results[0].geojson.features.find((f) => f.properties?.["i"] === 0);
+    // High value with a high neighbor (R): High-High. From the vertex mean its
+    // neighbor would be Q (low): High-Low.
+    assert.equal(square10?.properties?.["v_lisa_q"], 1);
+  });
+
+  it("subtracts a hole from a polygon's area centroid", () => {
+    // A 10° square with a 3°x2° hole on its west side: its area centroid
+    // (5.16, 5) lies east of the hole, so its nearest neighbor is D (east, centre
+    // 11.5). Adding the hole instead would put the centroid at (4.86, 5), making
+    // B (west, centre -1.5) the nearest neighbor.
+    const ring = (x0: number, y0: number, x1: number, y1: number) => [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ];
+    const layer = pointLayer([]);
+    layer.geojson = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { v: 10, i: 0 },
+          geometry: { type: "Polygon", coordinates: [ring(0, 0, 10, 10), ring(1, 4, 4, 6)] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 10, i: 1 },
+          geometry: { type: "Polygon", coordinates: [ring(-2, 4.5, -1, 5.5)] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 0, i: 2 },
+          geometry: { type: "Polygon", coordinates: [ring(11, 4.5, 12, 5.5)] },
+        },
+      ],
+    };
+    const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+    const holed = results[0].geojson.features.find((f) => f.properties?.["i"] === 0);
+    // High value with a low neighbor (D): High-Low.
+    assert.equal(holed?.properties?.["v_lisa_q"], 4);
+  });
+
+  it("subtracts a clockwise hole from a polygon's area centroid", () => {
+    // Same shape as the test above, but the hole is written clockwise, so its
+    // shoelace sum has the opposite sign. It must still be subtracted.
+    const ring = (x0: number, y0: number, x1: number, y1: number) => [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ];
+    const clockwiseHole = ring(1, 4, 4, 6).reverse();
+    const layer = pointLayer([]);
+    layer.geojson = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { v: 10, i: 0 },
+          geometry: { type: "Polygon", coordinates: [ring(0, 0, 10, 10), clockwiseHole] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 10, i: 1 },
+          geometry: { type: "Polygon", coordinates: [ring(-2, 4.5, -1, 5.5)] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 0, i: 2 },
+          geometry: { type: "Polygon", coordinates: [ring(11, 4.5, 12, 5.5)] },
+        },
+      ],
+    };
+    const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+    const holed = results[0].geojson.features.find((f) => f.properties?.["i"] === 0);
+    // High value with a low neighbor (D), as in the counter-clockwise case.
+    assert.equal(holed?.properties?.["v_lisa_q"], 4);
+  });
+
+  it("locates a MultiPolygon with an empty first part by its other parts", () => {
+    // The empty first part must not drop the feature: its centroid comes from the
+    // non-empty part centred at (10, 5), so its nearest neighbor is E (low, 7.5).
+    const ring = (x0: number, y0: number, x1: number, y1: number) => [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ];
+    const layer = pointLayer([]);
+    layer.geojson = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { v: 10, i: 0 },
+          geometry: { type: "MultiPolygon", coordinates: [[], [ring(9, 4, 11, 6)]] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 0, i: 1 },
+          geometry: { type: "Polygon", coordinates: [ring(7, 4.5, 8, 5.5)] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 10, i: 2 },
+          geometry: { type: "Polygon", coordinates: [ring(3.5, 4.5, 4.5, 5.5)] },
+        },
+      ],
+    };
+    const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+    const multi = results[0].geojson.features.find((f) => f.properties?.["i"] === 0);
+    // High value with a low neighbor (E): High-Low, so the feature was located.
+    assert.equal(multi?.properties?.["v_lisa_q"], 4);
+  });
+
+  it("weights a MultiPolygon's parts by area when finding its centroid", () => {
+    // Parts of area 1 (centre x=0) and 4 (centre x=10) give an area-weighted
+    // centroid at x=8, so its nearest neighbor is E (low, centre 7.5). The
+    // unweighted mean of the part centres, x=5, would pick F (high, centre 4).
+    const ring = (x0: number, y0: number, x1: number, y1: number) => [
+      [x0, y0],
+      [x1, y0],
+      [x1, y1],
+      [x0, y1],
+      [x0, y0],
+    ];
+    const layer = pointLayer([]);
+    layer.geojson = {
+      type: "FeatureCollection",
+      features: [
+        {
+          type: "Feature",
+          properties: { v: 10, i: 0 },
+          geometry: {
+            type: "MultiPolygon",
+            coordinates: [[ring(-0.5, 4.5, 0.5, 5.5)], [ring(9, 4, 11, 6)]],
+          },
+        },
+        {
+          type: "Feature",
+          properties: { v: 0, i: 1 },
+          geometry: { type: "Polygon", coordinates: [ring(7, 4.5, 8, 5.5)] },
+        },
+        {
+          type: "Feature",
+          properties: { v: 10, i: 2 },
+          geometry: { type: "Polygon", coordinates: [ring(3.5, 4.5, 4.5, 5.5)] },
+        },
+      ],
+    };
+    const { results } = run(localMoransITool, layer, { k: 1, permutations: 99 });
+    const multi = results[0].geojson.features.find((f) => f.properties?.["i"] === 0);
+    // High value with a low neighbor (E): High-Low.
+    assert.equal(multi?.properties?.["v_lisa_q"], 4);
+  });
 });
 
 describe("average nearest neighbor", () => {
@@ -263,6 +470,193 @@ describe("average nearest neighbor", () => {
       loggedNumber(run(averageNearestNeighborTool, withElevation, {}).messages, "NN ratio:"),
       loggedNumber(run(averageNearestNeighborTool, flat, {}).messages, "NN ratio:"),
     );
+  });
+
+  it("measures distances and the study area on the WGS 84 ellipsoid", () => {
+    // The corners of a 1° box at 45–46° N. Expected values computed with
+    // pyproj 3.8.0: Geod(ellps="WGS84").inv(...) (GeographicLib) for the
+    // nearest-neighbour distances (the east-west sides), and for the box between
+    // the parallels, 8,686,494,956.670 m², its area in the WGS 84 cylindrical
+    // equal-area projection EPSG:6933, where it is a rectangle.
+    const corners = pointLayer([
+      [9, 45, {}],
+      [10, 45, {}],
+      [9, 46, {}],
+      [10, 46, {}],
+    ]);
+    const { messages } = run(averageNearestNeighborTool, corners, {});
+    assert.equal(loggedNumber(messages, "Observed mean distance:"), 78154.56);
+    assert.equal(loggedNumber(messages, "Expected mean distance:"), 23300.34);
+    assert.equal(loggedNumber(messages, "NN ratio:"), 3.3542);
+  });
+
+  it("measures a study area wider than 180° of longitude the long way round", () => {
+    // Same references as above. A ring of geodesics through the four corners
+    // would take the short way round: zero area for the whole globe, and a strip
+    // about 2° wide for -179° to 179°.
+    const globe = run(
+      averageNearestNeighborTool,
+      pointLayer([
+        [-180, -60, {}],
+        [180, 60, {}],
+        [0, 0, {}],
+        [90, 30, {}],
+        [-90, -30, {}],
+      ]),
+      {},
+    ).messages;
+    // Study area 441,233,920,694,280.7 m² (-180..180, -60..60).
+    assert.equal(loggedNumber(globe, "Observed mean distance:"), 7737790.92);
+    assert.equal(loggedNumber(globe, "Expected mean distance:"), 4696987.97);
+    assert.equal(loggedNumber(globe, "NN ratio:"), 1.6474);
+
+    const wide = run(
+      averageNearestNeighborTool,
+      pointLayer([
+        [-179, 10, {}],
+        [179, 20, {}],
+        [0, 15, {}],
+      ]),
+      {},
+    ).messages;
+    // Study area 42,550,157,488,306.9 m² (-179..179, 10..20).
+    assert.equal(loggedNumber(wide, "Observed mean distance:"), 6128459.07);
+    assert.equal(loggedNumber(wide, "Expected mean distance:"), 1883041.81);
+    assert.equal(loggedNumber(wide, "NN ratio:"), 3.2546);
+  });
+
+  it("skips a point whose latitude is beyond the pole", () => {
+    // GeographicLib has no distance to latitude 95°, so the point is left out
+    // like any other unlocatable geometry.
+    const corners: Array<[number, number, Record<string, unknown>]> = [
+      [9, 45, {}],
+      [10, 45, {}],
+      [9, 46, {}],
+      [10, 46, {}],
+    ];
+    const { messages } = run(
+      averageNearestNeighborTool,
+      pointLayer([...corners, [9.5, 95, {}]]),
+      {},
+    );
+    assert.ok(messages.includes("Average nearest neighbor (n=4):"));
+    assert.equal(loggedNumber(messages, "Observed mean distance:"), 78154.56);
+    // The skipped point does not stretch the study area either.
+    const without = run(averageNearestNeighborTool, pointLayer(corners), {});
+    assert.equal(
+      loggedNumber(messages, "Expected mean distance:"),
+      loggedNumber(without.messages, "Expected mean distance:"),
+    );
+  });
+});
+
+describe("average nearest neighbor extent", () => {
+  it("keeps a MultiPoint's full extent and leaves out one with a vertex beyond the pole", () => {
+    const base = pointLayer([
+      [9, 45, {}],
+      [10, 45, {}],
+      [9, 46, {}],
+    ]);
+    const withMulti = (coordinates: number[][]): GeoLibreLayer => ({
+      ...base,
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          ...base.geojson!.features,
+          { type: "Feature", properties: {}, geometry: { type: "MultiPoint", coordinates } },
+        ],
+      },
+    });
+    // A MultiPoint stretching north widens the box beyond its centroid.
+    const near = run(
+      averageNearestNeighborTool,
+      withMulti([
+        [10, 46],
+        [10, 46.01],
+      ]),
+      {},
+    );
+    const far = run(
+      averageNearestNeighborTool,
+      withMulti([
+        [10, 45.6],
+        [10, 47],
+      ]),
+      {},
+    );
+    assert.ok(
+      loggedNumber(far.messages, "Expected mean distance:") >
+        loggedNumber(near.messages, "Expected mean distance:"),
+    );
+    // A MultiPoint with a vertex at 95° cannot be located, so the run is the
+    // one without it.
+    const withPole = run(
+      averageNearestNeighborTool,
+      withMulti([
+        [10, 46],
+        [10, 95],
+      ]),
+      {},
+    );
+    const without = run(averageNearestNeighborTool, base, {});
+    assert.ok(withPole.messages.includes("Average nearest neighbor (n=3):"));
+    // A malformed GeometryCollection is left out instead of failing the tool.
+    const malformed: GeoLibreLayer = {
+      ...base,
+      geojson: {
+        type: "FeatureCollection",
+        features: [
+          ...base.geojson!.features,
+          // eslint-disable-next-line @typescript-eslint/no-explicit-any
+          { type: "Feature", properties: {}, geometry: { type: "GeometryCollection" } as any },
+        ],
+      },
+    };
+    const run3 = run(averageNearestNeighborTool, malformed, {});
+    assert.ok(run3.messages.includes("Average nearest neighbor (n=3):"));
+    assert.equal(
+      loggedNumber(withPole.messages, "Expected mean distance:"),
+      loggedNumber(without.messages, "Expected mean distance:"),
+    );
+  });
+});
+
+describe("distance-band weights", () => {
+  it("leaves out a point whose latitude is beyond the pole", () => {
+    const valid: Array<[number, number, Record<string, unknown>]> = [
+      [7.6869, 45.0703, { v: 1 }],
+      [13.77, 45.65, { v: 2 }],
+      [13.3615, 38.1157, { v: 3 }],
+      [12.4964, 41.9028, { v: 5 }],
+    ];
+    const params = { weightsType: "knn", k: 2, permutations: 99 };
+    const withInvalid = run(globalMoransITool, pointLayer([...valid, [10, 120, { v: 9 }]]), params);
+    const without = run(globalMoransITool, pointLayer(valid), params);
+    assert.ok(withInvalid.messages.some((m) => m.includes("(n=4)")));
+    assert.equal(
+      loggedNumber(withInvalid.messages, "Moran's I:"),
+      loggedNumber(without.messages, "Moran's I:"),
+    );
+  });
+
+  it("compares the band with the WGS 84 distance", () => {
+    // Torino–Trieste is 480.833 km on WGS 84 (GeographicLib via pyproj 3.8.0)
+    // and 479.510 km on the sphere of mean radius; Palermo is over 800 km from
+    // both. So a 480 km band leaves every point without a neighbour.
+    const layer = pointLayer([
+      [7.6869, 45.0703, { v: 1 }],
+      [13.77, 45.65, { v: 2 }],
+      [13.3615, 38.1157, { v: 3 }],
+    ]);
+    const params = (threshold: number) => ({
+      weightsType: "distance",
+      threshold,
+      permutations: 99,
+    });
+    const narrow = run(globalMoransITool, layer, params(480)).messages;
+    assert.ok(narrow.some((m) => m.includes("no feature has any neighbor")));
+    const wide = run(globalMoransITool, layer, params(481)).messages;
+    assert.ok(wide.some((m) => m.includes("Moran's I:")));
   });
 });
 
@@ -846,5 +1240,167 @@ describe("composite score tool", () => {
       nullHandling: "drop",
     });
     assert.ok(messages.some((m) => m.includes('"label" has no numeric values')));
+  });
+});
+
+describe("bounded neighbor search", () => {
+  // buildNeighbors and meanNearestNeighborDistance skip the geodesic for pairs
+  // their central-angle bounds already decide. Pin that the result is exactly
+  // what measuring every pair gives.
+  afterEach(() => setActiveEllipsoidId("earth"));
+
+  /** Mulberry32: a small seeded generator, so the point sets are reproducible. */
+  function seeded(seed: number): () => number {
+    let state = seed >>> 0;
+    return () => {
+      state = (state + 0x6d2b79f5) >>> 0;
+      let t = state;
+      t = Math.imul(t ^ (t >>> 15), t | 1);
+      t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  }
+
+  /** Every pair measured: the reference the bounded search must match. */
+  function bruteNeighbors(
+    coords: [number, number][],
+    type: string,
+    k: number,
+    thresholdKm: number,
+  ): number[][] {
+    return coords.map((p, i) => {
+      const distances = coords
+        .map((q, j) => ({ j, d: geodesicDistance(p, q) }))
+        .filter((e) => e.j !== i);
+      if (type === "distance") {
+        return distances.filter((e) => e.d <= thresholdKm * 1000).map((e) => e.j);
+      }
+      return distances
+        .sort((a, b) => a.d - b.d)
+        .slice(0, k)
+        .map((e) => e.j);
+    });
+  }
+
+  function bruteMeanNearest(coords: [number, number][]): number {
+    let sum = 0;
+    coords.forEach((p, i) => {
+      let nearest = Infinity;
+      coords.forEach((q, j) => {
+        if (j !== i) nearest = Math.min(nearest, geodesicDistance(p, q));
+      });
+      sum += nearest;
+    });
+    return sum / coords.length;
+  }
+
+  /**
+   * 300 points: 200 over northern Italy, 90 anywhere on the globe, and pairs
+   * that stress the bounds: duplicates (ties), short meridian steps at the
+   * equator (where the lower bound is tight) and points around the pole and
+   * across the antimeridian.
+   */
+  function pointSet(seed: number): [number, number][] {
+    const random = seeded(seed);
+    const coords: [number, number][] = [];
+    for (let i = 0; i < 200; i++) coords.push([7 + random() * 6, 44 + random() * 3]);
+    for (let i = 0; i < 90; i++) {
+      coords.push([random() * 360 - 180, (Math.asin(2 * random() - 1) * 180) / Math.PI]);
+    }
+    coords.push([9.19, 45.4642], [9.19, 45.4642], [0, 0], [0, 0.001], [0, 0.002]);
+    coords.push([179.999, 10], [-179.999, 10], [0, 89.9], [120, 89.9], [-120, 89.9]);
+    return coords;
+  }
+
+  const cases: [string, number, number][] = [
+    ["earth", 1, 25],
+    ["earth", 8, 60],
+    ["earth", 30, 3000],
+    ["mars", 8, 40],
+    ["moon", 8, 40],
+  ];
+  for (const [body, k, thresholdKm] of cases) {
+    it(`matches every-pair KNN, distance bands and nearest distances on ${body} (k=${k}, ${thresholdKm} km)`, () => {
+      setActiveEllipsoidId(body);
+      const coords = pointSet(k * 7919 + thresholdKm);
+      assert.deepEqual(buildNeighbors(coords, "knn", k, 0), bruteNeighbors(coords, "knn", k, 0));
+      assert.deepEqual(
+        buildNeighbors(coords, "distance", k, thresholdKm),
+        bruteNeighbors(coords, "distance", k, thresholdKm),
+      );
+      assert.equal(meanNearestNeighborDistance(coords), bruteMeanNearest(coords));
+    });
+  }
+});
+
+describe("space-time cube time steps (issue #3472)", () => {
+  const HOUR = 3_600_000;
+  const DAY = 86_400_000;
+  const WEEK = 7 * DAY;
+
+  it("merges a sliver of a trailing week into the previous step", () => {
+    // A year of continuous timestamps in weekly steps: 52 weeks + 17 hours.
+    const r = spaceTimeCubeSteps(364 * DAY + 17 * HOUR, WEEK, 0);
+    assert.equal(r.timeSteps, 52);
+    assert.equal(r.mergedTrailing, true);
+  });
+
+  it("merges the one-day 53rd week of date-only data", () => {
+    const r = spaceTimeCubeSteps(364 * DAY, WEEK, DAY);
+    assert.equal(r.timeSteps, 52);
+    assert.equal(r.mergedTrailing, true);
+  });
+
+  it("keeps a final step that the data fills", () => {
+    // Daily data in daily steps: the last day is a whole step.
+    assert.deepEqual(spaceTimeCubeSteps(4 * DAY, DAY, DAY), {
+      timeSteps: 5,
+      mergedTrailing: false,
+      trailingFraction: 1,
+    });
+    // More than half a week of tail stays its own step.
+    assert.equal(spaceTimeCubeSteps(2 * WEEK + 4 * DAY, WEEK, 0).timeSteps, 3);
+    // Daily data in hourly steps: the resolution is capped at one step, so no
+    // empty trailing hours are added.
+    assert.equal(spaceTimeCubeSteps(2 * DAY, HOUR, DAY).timeSteps, 49);
+  });
+
+  it("never merges below two steps", () => {
+    const r = spaceTimeCubeSteps(WEEK + HOUR, WEEK, 0);
+    assert.equal(r.timeSteps, 2);
+    assert.equal(r.mergedTrailing, false);
+  });
+
+  it("detects daily, hourly and continuous timestamps", () => {
+    assert.equal(timestampResolutionMs([5, 5 + DAY, 5 + 3 * DAY], 5), DAY);
+    assert.equal(timestampResolutionMs([0, HOUR, DAY], 0), HOUR);
+    assert.equal(timestampResolutionMs([0, 1234, DAY], 0), 0);
+  });
+
+  it("drops the partial final week from an Emerging Hot Spot run", () => {
+    const BASE = Date.UTC(2025, 0, 1, 3);
+    const pts: Array<[number, number, Record<string, unknown>]> = [];
+    // 52 full weeks of background events on a 4×4 grid, then one late event.
+    for (let week = 0; week < 52; week++)
+      for (let row = 0; row < 4; row++)
+        for (let col = 0; col < 4; col++)
+          pts.push([col * 0.05, row * 0.05, { t: BASE + week * WEEK + (row + col) * HOUR }]);
+    pts.push([0.15, 0.15, { t: BASE + 52 * WEEK + 5 * HOUR }]);
+    const { messages, results } = run(emergingHotSpotTool, pointLayer(pts), {
+      timeField: "t",
+      cellSize: 5,
+      timeStep: 1,
+      timeStepUnit: "weeks",
+      confidence: "95",
+    });
+    assert.ok(messages.some((m) => m.includes("Merged a partial final time step")));
+    const props = results[0].geojson.features[0].properties ?? {};
+    assert.equal(props.time_steps, 52);
+    // Merging keeps the trailing event: every point is still counted.
+    const total = results[0].geojson.features.reduce(
+      (sum, f) => sum + (f.properties?.total as number),
+      0,
+    );
+    assert.equal(total, pts.length);
   });
 });

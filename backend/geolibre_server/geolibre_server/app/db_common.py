@@ -2,15 +2,23 @@
 
 from __future__ import annotations
 
+import hashlib
 import ipaddress
+import json
+import math
 import os
 import re
 from dataclasses import dataclass
-from typing import Any, Iterable, Optional
+from typing import Any, Callable, Iterable, Optional
 
 from fastapi import HTTPException
 
-from geolibre_server import vector_ops
+# Editable database layers (PostGIS, SQL Server) are read whole into one
+# GeoJSON response and diffed whole on write-back, so they need a cap, but a
+# far higher one than the geoprocessing payload cap in vector_ops: a 1.2M-point
+# table reads in about ten seconds. Deployments can move it with the env var.
+DB_MAX_FEATURES_ENV = "GEOLIBRE_DB_MAX_FEATURES"
+DEFAULT_DB_MAX_FEATURES = 1_000_000
 
 # Explicit opt-in only. Desktop spawns a loopback-bound, token-authenticated
 # sidecar for the same local user; shared deployments leave the variable
@@ -143,15 +151,62 @@ def json_safe(value: Any) -> Any:
     return str(value)
 
 
+def db_max_features() -> int:
+    """Return the feature cap for editable database layers.
+
+    Read on every call rather than at import, so the value can be set at runtime.
+
+    Returns:
+        The positive integer in ``GEOLIBRE_DB_MAX_FEATURES``, or
+        :data:`DEFAULT_DB_MAX_FEATURES` when it is unset or blank.
+
+    Raises:
+        HTTPException: 500 when the variable is not a positive integer below
+            the bigint range.
+    """
+    raw = os.environ.get(DB_MAX_FEATURES_ENV, "").strip()
+    if not raw:
+        return DEFAULT_DB_MAX_FEATURES
+    try:
+        value = int(raw)
+    except ValueError:
+        value = 0
+    # The cap is bound into LIMIT / TOP (?), so it must fit a bigint.
+    if value <= 0 or value >= 2**63 - 1:
+        raise HTTPException(status_code=500, detail=f"{DB_MAX_FEATURES_ENV} is invalid")
+    return value
+
+
+def feature_limit_error(
+    limit: int, action: str, hint: str = "", subject: str = "Table"
+) -> HTTPException:
+    """Build the HTTP 413 raised when a table or payload exceeds the cap.
+
+    Args:
+        limit: The cap that was exceeded.
+        action: What was refused, e.g. ``"editable layers"``.
+        hint: An optional extra sentence naming an alternative.
+        subject: What exceeded the cap, ``"Table"`` or ``"Layer"``.
+
+    Returns:
+        The exception, naming the setting that raises the cap.
+    """
+    parts = (
+        f"{subject} exceeds the {limit}-feature limit for {action}.",
+        hint.strip(),
+        f"To allow more, set {DB_MAX_FEATURES_ENV} on the processing server.",
+    )
+    return HTTPException(status_code=413, detail=" ".join(part for part in parts if part))
+
+
 def require_features(geojson: Optional[dict]) -> list[dict]:
     """Validate that a GeoJSON payload contains a non-empty, bounded feature list."""
     features = geojson.get("features") if geojson else None
     if not isinstance(features, list) or not features:
         raise HTTPException(status_code=400, detail="No features to write.")
-    if len(features) > vector_ops.MAX_FEATURES:
-        raise HTTPException(
-            status_code=413, detail=f"Layer exceeds the {vector_ops.MAX_FEATURES}-feature limit"
-        )
+    limit = db_max_features()
+    if len(features) > limit:
+        raise feature_limit_error(limit, "editable write-back", subject="Layer")
     return features
 
 
@@ -269,3 +324,64 @@ def plan_feature_diff(
     if deletes and not caps.get("delete", True):
         raise HTTPException(status_code=403, detail="Layer capability excludes feature deletion.")
     return FeatureDiff(updates, inserts, deletes, sorted(skipped))
+
+
+def validate_bbox(bbox: Optional[list[float]]) -> Optional[tuple[float, float, float, float]]:
+    """Validate an optional WGS84 bounding box ``[min_x, min_y, max_x, max_y]``."""
+    if bbox is None:
+        return None
+    if len(bbox) != 4:
+        raise HTTPException(
+            status_code=400, detail="bbox must contain 4 numbers: [min_x, min_y, max_x, max_y]"
+        )
+    vals = [float(v) for v in bbox]
+    if any(not math.isfinite(v) for v in vals):
+        raise HTTPException(status_code=400, detail="bbox coordinates must be finite numbers")
+    min_x, min_y, max_x, max_y = vals
+    if min_x >= max_x or min_y >= max_y:
+        raise HTTPException(status_code=400, detail="bbox requires min_x < max_x and min_y < max_y")
+    return min_x, min_y, max_x, max_y
+
+
+def row_state_hash(geometry: Any, properties: dict[str, Any]) -> str:
+    """Compute a deterministic SHA-256 digest of a stored feature's geometry and attributes."""
+    canonical = json.dumps(
+        {"geometry": geometry, "properties": properties},
+        sort_keys=True,
+        separators=(",", ":"),
+    )
+    return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
+
+
+def check_optimistic_concurrency(
+    existing_rows: dict[Any, tuple[Any, dict[str, Any]]],
+    expected_row_hashes: Optional[dict[str, str]],
+    target_keys: Iterable[Any],
+    *,
+    hash_fn: Callable[[Any, dict[str, Any]], str] = row_state_hash,
+) -> None:
+    """Raise HTTP 409 when any modified or deleted row changed concurrently since read."""
+    if not expected_row_hashes:
+        return
+    conflicts: list[str] = []
+    for key in target_keys:
+        key_str = str(key)
+        expected = expected_row_hashes.get(key_str)
+        if expected is None:
+            continue
+        current = existing_rows.get(key)
+        if current is None:
+            conflicts.append(key_str)
+            continue
+        current_geom, current_props = current
+        if hash_fn(current_geom, current_props) != expected:
+            conflicts.append(key_str)
+    if conflicts:
+        sample = ", ".join(conflicts[:5])
+        raise HTTPException(
+            status_code=409,
+            detail=(
+                f"Concurrent modification detected on feature(s): {sample}. "
+                "Reload the layer and retry."
+            ),
+        )

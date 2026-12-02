@@ -1,3 +1,7 @@
+import { godsEyeViewRuntime } from "../builtin-plugin-panels";
+import { GODS_EYE_VIEW_PLUGIN_ID } from "../plugin-ids";
+export { GODS_EYE_VIEW_PLUGIN_ID } from "../plugin-ids";
+import { builtInPluginProperties } from "../builtin-plugin-metadata";
 import { createCzmlLayer, useAppStore } from "@geolibre/core";
 import type { CesiumSceneHandle } from "@geolibre/map";
 import type { GeoLibreAppAPI, GeoLibrePlugin, GeoLibrePluginCredentials } from "../types";
@@ -34,7 +38,15 @@ import {
   viewportQueryBounds,
 } from "./gods-eye-view-viewport-feeds";
 import { OVERPASS_REQUEST_TIMEOUT_MS } from "./osm-downloader-api";
-import { fetchMilitaryFlightsCzml, fetchOpenSkyCzml } from "./gods-eye-view-aircraft-feeds";
+import {
+  AIRCRAFT_MODEL_ALL_LIMIT,
+  AIRCRAFT_MODEL_PROXIMITY_LIMIT,
+  type AircraftModelMode,
+  fetchMilitaryFlightsCzml,
+  fetchOpenSkyCzml,
+  selectNearestAircraftIds,
+  viewportCenter,
+} from "./gods-eye-view-aircraft-feeds";
 import {
   CCTV_MAX_VIEW_SPAN_DEGREES,
   CCTV_PREVIEW_MODES,
@@ -57,8 +69,8 @@ import {
   AisStreamClient,
   vesselsToCzml,
 } from "./gods-eye-view-vessel-feeds";
+import { withSelectChevron } from "../panel-dom";
 
-export const GODS_EYE_VIEW_PLUGIN_ID = "gods-eye-view";
 export const GODS_EYE_VIEW_EARTHQUAKES_FLAG = "godsEyeViewEarthquakes";
 export const GODS_EYE_VIEW_SATELLITES_FLAG = "godsEyeViewSatellites";
 export const GODS_EYE_VIEW_DENSE_SATELLITES_FLAG = "godsEyeViewDenseSatellites";
@@ -162,18 +174,38 @@ const RADIO_CATEGORY_LABELS: Record<RadioCategory, readonly [key: string, fallba
   all: ["panel.godsEyeView.options.radioCategories.all", "All"],
   news: ["panel.godsEyeView.options.radioCategories.news", "News"],
   talk: ["panel.godsEyeView.options.radioCategories.talk", "Talk"],
-  weather: ["panel.godsEyeView.options.radioCategories.weather", "Weather / Emergency"],
-  "public-safety": ["panel.godsEyeView.options.radioCategories.publicSafety", "Public Safety"],
+  weather: ["panel.godsEyeView.options.radioCategories.weather", "Weather / emergency"],
+  "public-safety": ["panel.godsEyeView.options.radioCategories.publicSafety", "Public safety"],
   "aviation-marine": [
     "panel.godsEyeView.options.radioCategories.aviationMarine",
-    "Aviation / Marine",
+    "Aviation / marine",
   ],
   "traffic-transit": [
     "panel.godsEyeView.options.radioCategories.trafficTransit",
-    "Traffic / Transit",
+    "Traffic / transit",
   ],
   music: ["panel.godsEyeView.options.radioCategories.music", "Music"],
   other: ["panel.godsEyeView.options.radioCategories.other", "Other"],
+};
+
+const AIRCRAFT_MODEL_OPTION: FeedOptionDescriptor = {
+  id: "models",
+  label: ["panel.godsEyeView.options.flightModels", "3D models"],
+  choices: [
+    {
+      value: "off" satisfies AircraftModelMode,
+      label: ["panel.godsEyeView.options.flightModelsOff", "Off (markers only)"],
+    },
+    {
+      value: "proximity" satisfies AircraftModelMode,
+      label: ["panel.godsEyeView.options.flightModelsProximity", "Nearest"],
+    },
+    {
+      value: "all" satisfies AircraftModelMode,
+      label: ["panel.godsEyeView.options.flightModelsAll", "All"],
+    },
+  ],
+  defaultValue: "off" satisfies AircraftModelMode,
 };
 
 /**
@@ -187,23 +219,39 @@ const RADIO_CATEGORY_LABELS: Record<RadioCategory, readonly [key: string, fallba
 const FEED_DESCRIPTORS = {
   flights: {
     group: "movement",
-    label: ["panel.godsEyeView.flights", "Live Flights"],
+    label: ["panel.godsEyeView.flights", "Live flights"],
     attribution: "Live flights: © OpenSky Network; aircraft details: ADSBDB",
     refreshIntervalMs: 30_000,
     timeoutMs: 20_000,
     flag: GODS_EYE_VIEW_FLIGHTS_FLAG,
     defaultEnabled: false,
-    fetch: ({ signal, window, bounds }) => fetchOpenSkyCzml(window, { signal, bounds }),
+    options: [AIRCRAFT_MODEL_OPTION],
+    viewportKey: (bounds) => aircraftViewportKey("flights", bounds),
+    hasQueryableViewport: () => false,
+    fetch: ({ signal, window, bounds, options }) =>
+      fetchOpenSkyCzml(window, {
+        signal,
+        bounds,
+        modelMode: options.models as AircraftModelMode,
+      }),
   },
   militaryFlights: {
     group: "movement",
-    label: ["panel.godsEyeView.militaryFlights", "Military Flights"],
+    label: ["panel.godsEyeView.militaryFlights", "Military flights"],
     attribution: "Military flights: adsb.lol, ODbL; aircraft details: ADSBDB",
     refreshIntervalMs: 15_000,
     timeoutMs: 20_000,
     flag: GODS_EYE_VIEW_MILITARY_FLIGHTS_FLAG,
     defaultEnabled: false,
-    fetch: ({ signal, window, bounds }) => fetchMilitaryFlightsCzml(window, { signal, bounds }),
+    options: [AIRCRAFT_MODEL_OPTION],
+    viewportKey: (bounds) => aircraftViewportKey("militaryFlights", bounds),
+    hasQueryableViewport: () => false,
+    fetch: ({ signal, window, bounds, options }) =>
+      fetchMilitaryFlightsCzml(window, {
+        signal,
+        bounds,
+        modelMode: options.models as AircraftModelMode,
+      }),
   },
   satellites: {
     group: "movement",
@@ -231,7 +279,7 @@ const FEED_DESCRIPTORS = {
   },
   bikeShare: {
     group: "movement",
-    label: ["panel.godsEyeView.bikeShare", "Bike Share"],
+    label: ["panel.godsEyeView.bikeShare", "Bike share"],
     attribution: "Bike share: GBFS feeds from participating public systems",
     refreshIntervalMs: 5 * 60_000,
     timeoutMs: 60_000,
@@ -241,7 +289,7 @@ const FEED_DESCRIPTORS = {
   },
   vessels: {
     group: "movement",
-    label: ["panel.godsEyeView.vessels", "Live AIS Vessels"],
+    label: ["panel.godsEyeView.vessels", "Live AIS vessels"],
     attribution: "Live vessels: AISStream.io",
     // A snapshot of the open socket, so this costs no request.
     refreshIntervalMs: 10_000,
@@ -291,7 +339,7 @@ const FEED_DESCRIPTORS = {
   },
   transit: {
     group: "movement",
-    label: ["panel.godsEyeView.transit", "Live Transit"],
+    label: ["panel.godsEyeView.transit", "Live transit"],
     attribution:
       "Live transit: MBTA/MassDOT; CapMetro; Metro Transit; HSL; OVapi; Entur; TransLink Queensland",
     refreshIntervalMs: 15_000,
@@ -302,7 +350,7 @@ const FEED_DESCRIPTORS = {
   },
   streetTraffic: {
     group: "movement",
-    label: ["panel.godsEyeView.streetTraffic", "Simulated Street Traffic"],
+    label: ["panel.godsEyeView.streetTraffic", "Simulated street traffic"],
     attribution:
       "Simulated vehicle positions on © OpenStreetMap contributors, ODbL 1.0; live flow: © TomTom",
     // Road geometry changes slowly, but live flow is worth re-reading. The roads
@@ -348,7 +396,7 @@ const FEED_DESCRIPTORS = {
   },
   osmInfrastructure: {
     group: "infrastructure",
-    label: ["panel.godsEyeView.osmInfrastructure", "OSM Infrastructure"],
+    label: ["panel.godsEyeView.osmInfrastructure", "OSM infrastructure"],
     attribution: "OSM infrastructure: © OpenStreetMap contributors, ODbL 1.0",
     refreshIntervalMs: 60 * 60_000,
     // Overpass gets the same longer budget as the shared OSM downloader.
@@ -369,7 +417,7 @@ const FEED_DESCRIPTORS = {
   },
   cables: {
     group: "infrastructure",
-    label: ["panel.godsEyeView.cables", "Submarine Cables"],
+    label: ["panel.godsEyeView.cables", "Submarine cables"],
     attribution: "Submarine cables: © TeleGeography, submarinecablemap.com, CC BY-NC-SA 3.0",
     refreshIntervalMs: 24 * 60 * 60_000,
     timeoutMs: 60_000,
@@ -403,7 +451,7 @@ const FEED_DESCRIPTORS = {
   },
   spaceMissions: {
     group: "events",
-    label: ["panel.godsEyeView.spaceMissions", "Space Missions (30d)"],
+    label: ["panel.godsEyeView.spaceMissions", "Space missions (30d)"],
     attribution: "Space missions: Launch Library 2, The Space Devs",
     refreshIntervalMs: 15 * 60_000,
     timeoutMs: 30_000,
@@ -413,7 +461,7 @@ const FEED_DESCRIPTORS = {
   },
   activeFires: {
     group: "events",
-    label: ["panel.godsEyeView.activeFires", "Active Fires (24h)"],
+    label: ["panel.godsEyeView.activeFires", "Active fires (24h)"],
     attribution: "Active fires: NASA FIRMS, VIIRS NRT (NOAA-20, NOAA-21, Suomi NPP)",
     // The relay caches for 30 minutes; polling faster would only re-read it.
     refreshIntervalMs: 30 * 60_000,
@@ -425,7 +473,7 @@ const FEED_DESCRIPTORS = {
   },
   mappedAlpr: {
     group: "cameras",
-    label: ["panel.godsEyeView.mappedAlpr", "Mapped ALPR Cameras"],
+    label: ["panel.godsEyeView.mappedAlpr", "Mapped ALPR cameras"],
     attribution: "Mapped ALPR cameras: © OpenStreetMap contributors, ODbL 1.0",
     refreshIntervalMs: 60 * 60_000,
     timeoutMs: OVERPASS_REQUEST_TIMEOUT_MS,
@@ -439,7 +487,7 @@ const FEED_DESCRIPTORS = {
   },
   cctv: {
     group: "cameras",
-    label: ["panel.godsEyeView.cctv", "Public CCTV Cameras"],
+    label: ["panel.godsEyeView.cctv", "Public CCTV cameras"],
     attribution:
       "Public camera imagery: TfL Open Data; City of Austin; City of Calgary; Fintraffic; Ontario 511; DriveBC; Live Traffic NSW; Caltrans",
     refreshIntervalMs: 60_000,
@@ -483,7 +531,7 @@ const FEED_DESCRIPTORS = {
   },
   radio: {
     group: "utilities",
-    label: ["panel.godsEyeView.radio", "Radio Stations"],
+    label: ["panel.godsEyeView.radio", "Radio stations"],
     attribution: "Radio stations: Radio Browser (radio-browser.info), public domain",
     refreshIntervalMs: 60 * 60_000,
     timeoutMs: 20_000,
@@ -627,6 +675,41 @@ function feedOptions(feed: FeedId): Record<string, string> {
 
 function cctvPreviewMode(): CctvPreviewMode {
   return feedOptions("cctv").previews as CctvPreviewMode;
+}
+
+function aircraftModelMode(feed: "flights" | "militaryFlights"): AircraftModelMode {
+  return feedOptions(feed).models as AircraftModelMode;
+}
+
+function aircraftViewportKey(
+  feed: "flights" | "militaryFlights",
+  bounds: FeedFetchContext["bounds"],
+): string {
+  const mode = aircraftModelMode(feed);
+  if (mode === "off" || !bounds) return mode;
+  const features = ownedLayer(feed)?.geojson?.features;
+  if (!features) {
+    const [centerLon, centerLat] = viewportCenter(bounds);
+    return `${mode}:${Math.round(centerLon)},${Math.round(centerLat)}`;
+  }
+  const limit = mode === "proximity" ? AIRCRAFT_MODEL_PROXIMITY_LIMIT : AIRCRAFT_MODEL_ALL_LIMIT;
+  // When every aircraft in the snapshot fits within the mode's model cap,
+  // panning cannot change which entities receive 3D models.
+  if (features.length <= limit) return mode;
+  // Key directly on the sorted set of nearest aircraft IDs so sub-degree pans
+  // that change the selected 3D-model set always trigger a redraw, while pans
+  // that keep the exact same selection skip unnecessary rebuilds.
+  const points: Array<{ id: string; longitude: number; latitude: number }> = [];
+  for (const feature of features) {
+    if (feature.geometry.type !== "Point") continue;
+    const id = feature.id === undefined ? null : String(feature.id);
+    const [longitude, latitude] = feature.geometry.coordinates;
+    if (id && Number.isFinite(longitude) && Number.isFinite(latitude)) {
+      points.push({ id, longitude, latitude });
+    }
+  }
+  const selectedIds = selectNearestAircraftIds(points, mode, bounds).sort();
+  return `${mode}:${selectedIds.join(",")}`;
 }
 
 function feedName(feed: FeedId): string {
@@ -885,12 +968,12 @@ async function refreshFeed(feed: FeedId, force = true): Promise<void> {
       options,
     });
     if (generation !== state.generation || !state.enabled) return;
-    const updatedAt = new Date();
-    upsertLayer(feed, payload, updatedAt);
+    const snapshotAt = payload.fetchedAt ?? new Date();
+    upsertLayer(feed, payload, snapshotAt);
     if (descriptor.ownsClockWindow) applyFeedClockWindow(window);
-    state.lastUpdated = updatedAt;
+    state.lastUpdated = snapshotAt;
     state.retryAfter = 0;
-    state.lastViewportKey = viewportKey;
+    state.lastViewportKey = descriptor.viewportKey?.(bounds, zoom) ?? viewportKey;
     state.lastOptionsKey = optionsKey;
     if (feed === "satellites") syncDenseCatalog();
   } catch (error) {
@@ -1107,7 +1190,7 @@ function speedRow(): HTMLElement {
   label.htmlFor = "gods-eye-view-speed";
   label.textContent = translate("panel.godsEyeView.speed", "Speed");
   label.style.cssText = "font-weight:600";
-  const select = document.createElement("select");
+  const select = withSelectChevron(document.createElement("select"));
   select.id = "gods-eye-view-speed";
   select.disabled = !cesiumRef;
   for (const option of SPEED_OPTIONS) {
@@ -1138,7 +1221,7 @@ function optionRow(feed: FeedId, option: FeedOptionDescriptor): HTMLElement {
   label.htmlFor = id;
   label.textContent = translate(...option.label);
   label.style.cssText = "font-size:11px;color:hsl(var(--muted-foreground))";
-  const select = document.createElement("select");
+  const select = withSelectChevron(document.createElement("select"));
   select.id = id;
   select.disabled = !cesiumRef;
   const current = feedOptions(feed)[option.id];
@@ -1170,11 +1253,11 @@ const KEY_PROVIDER_DETAILS: Record<
   { label: readonly [key: string, fallback: string]; signupUrl: string }
 > = {
   tomtom: {
-    label: ["panel.godsEyeView.apiKeys.tomtom", "TomTom (Street Traffic live flow)"],
+    label: ["panel.godsEyeView.apiKeys.tomtom", "TomTom (street traffic live flow)"],
     signupUrl: "https://developer.tomtom.com/",
   },
   aisstream: {
-    label: ["panel.godsEyeView.apiKeys.aisstream", "AISStream (Live AIS Vessels)"],
+    label: ["panel.godsEyeView.apiKeys.aisstream", "AISStream (live AIS vessels)"],
     signupUrl: "https://aisstream.io/",
   },
 };
@@ -1487,7 +1570,7 @@ function activate(app: GeoLibreAppAPI): void {
   unregisterPanel =
     app.registerRightPanel?.({
       id: GODS_EYE_VIEW_PLUGIN_ID,
-      title: () => translate("toolbar.plugin.gods-eye-view", "God's Eye View"),
+      title: () => translate("toolbar.plugin.gods-eye-view", "God's eye view"),
       dock: "replace-style",
       defaultWidth: 320,
       render(container) {
@@ -1598,17 +1681,15 @@ function deactivate(): void {
 }
 
 export const godsEyeViewPlugin: GeoLibrePlugin = {
-  id: GODS_EYE_VIEW_PLUGIN_ID,
-  name: "God's Eye View",
-  version: "0.2.0",
-  activeByDefault: false,
+  ...builtInPluginProperties("gods-eye-view"),
+
   // Every 2D engine, not just MapLibre: `engines` decides whether the Plugins
   // menu entry can be toggled at all, so leaving Mapbox and ArcGIS out greyed
   // the panel out on those renderers and put the "switch to the 3D globe" note
   // behind the very door it was written to open. The feeds still render only on
   // the globe — `activate` handles having no primary Cesium scene — which is
   // the same split `flight-simulator.ts` declares.
-  engines: ["cesium", "maplibre", "mapbox", "arcgis"],
+
   activate,
   deactivate,
   // The host drops plugin settings that are not strictly JSON-compatible, so
@@ -1638,3 +1719,5 @@ export const godsEyeViewPlugin: GeoLibrePlugin = {
     return true;
   },
 };
+
+godsEyeViewRuntime.reattach = reattachGodsEyeView;

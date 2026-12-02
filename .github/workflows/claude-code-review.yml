@@ -72,8 +72,15 @@ on:
 #     but cancel-in-progress has already killed the first. Per-name keeps the
 #     review isolated from every other label, while remove-and-re-add of
 #     `claude-review` still supersedes its own older run, which is what we want.)
+#   - a bot push or label on PR N         -> claude-review-pull_request_target-N-bot-<run id>
+#     (unique per run. pre-commit.ci pushes an auto-format commit seconds after
+#     a PR opens; in the shared `push` slot that run, which the job's `if:` then
+#     skips for its Bot sender, cancelled the in-flight review first, so the PR
+#     got no review at all. A bot-sent event is never reviewed, so it must not
+#     supersede anything. Checked before the label term so a bot label can't
+#     cancel a human-requested `claude-review` run in the same label slot.)
 concurrency:
-  group: claude-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.comment.id || (github.event.action == 'labeled' && format('label-{0}', github.event.label.name)) || 'push' }}
+  group: claude-review-${{ github.event_name }}-${{ github.event.pull_request.number || github.event.issue.number }}-${{ github.event.comment.id || (github.event.sender.type == 'Bot' && format('bot-{0}', github.run_id)) || (github.event.action == 'labeled' && format('label-{0}', github.event.label.name)) || 'push' }}
   cancel-in-progress: true
 
 jobs:
@@ -332,7 +339,7 @@ jobs:
         # does not strand us on an old version. When it bumps, re-read the
         # action's release notes for changes to the scrub, MCP wiring, or the
         # `execution_file` contract that the summary step below parses.
-        uses: anthropics/claude-code-action@16f9f71ab9c490faf367f94dd294897edc25be33 # v1 (Claude Code 2.1.220)
+        uses: anthropics/claude-code-action@4411a9e9b0283becf4b924f7bce360fd7756c78c # v1 (Claude Code 2.1.220)
         with:
           # Use the workflow's GITHUB_TOKEN for GitHub API calls instead of the
           # default OIDC -> Claude GitHub App token exchange. That exchange
@@ -352,6 +359,12 @@ jobs:
           # and posts comments with the minimal-scope GITHUB_TOKEN, never runs the
           # PR's code, and restricts tools via claude_args below.
           allowed_non_write_users: "*"
+          # claude-code-action 1.0.288 and later skip every pull request from a fork
+          # ("Skipped, because allow_fork_prs is not true") unless this is set, and
+          # the check still passes, so nothing shows the review is missing. Fork PRs
+          # are the ones this pull_request_target workflow exists for; the job's `if:`
+          # above decides which are eligible.
+          allow_fork_prs: "true"
           prompt: |
             Perform a thorough code review of pull request ${{ github.repository }}/pull/${{ steps.pr.outputs.number }}.
 

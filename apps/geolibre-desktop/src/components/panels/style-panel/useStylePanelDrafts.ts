@@ -6,7 +6,7 @@ import {
   type VectorStyleMode,
   type VectorStyleStop,
 } from "@geolibre/core";
-import { getVectorLayerPropertyValues } from "@geolibre/plugins";
+import { getVectorLayerPropertyValues } from "@geolibre/plugins/maplibre-vector";
 import type { MapEngine } from "@geolibre/map";
 import { type RefObject, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
@@ -92,6 +92,18 @@ export function useStylePanelDrafts(
     DEFAULT_LAYER_STYLE.extrusionHeightScale,
   );
   const [draftExtrusionBase, setDraftExtrusionBase] = useState(DEFAULT_LAYER_STYLE.extrusionBase);
+  const [draftExtrusionBaseProperty, setDraftExtrusionBaseProperty] = useState(
+    DEFAULT_LAYER_STYLE.extrusionBaseProperty,
+  );
+  const [draftExtrusionBaseScale, setDraftExtrusionBaseScale] = useState(
+    DEFAULT_LAYER_STYLE.extrusionBaseScale,
+  );
+  const [draftExtrusionFloorHeight, setDraftExtrusionFloorHeight] = useState(
+    DEFAULT_LAYER_STYLE.extrusionFloorHeight,
+  );
+  const [draftBaseExpression, setDraftBaseExpression] = useState(
+    DEFAULT_LAYER_STYLE.extrusionBaseExpression,
+  );
   const [draftAdvancedExtrusionEnabled, setDraftAdvancedExtrusionEnabled] = useState(
     DEFAULT_LAYER_STYLE.extrusionAdvancedStyleEnabled,
   );
@@ -105,6 +117,7 @@ export function useStylePanelDrafts(
     min: number;
     max: number;
   } | null>(null);
+  const [draftLayerId, setDraftLayerId] = useState<string | null>(layer?.id ?? null);
   const [loadedVectorPropertyValues, setLoadedVectorPropertyValues] = useState<{
     layerId: string;
     /** Attribute samples keyed by property name (classification and/or size field). */
@@ -115,6 +128,7 @@ export function useStylePanelDrafts(
 
   useEffect(() => {
     if (!layer) {
+      setDraftLayerId(null);
       setDraftBeforeId("");
       setDraftColorExpression("");
       setDraftHeightExpression("");
@@ -131,12 +145,17 @@ export function useStylePanelDrafts(
       setDraftExtrusionHeightProperty(DEFAULT_LAYER_STYLE.extrusionHeightProperty);
       setDraftExtrusionHeightScale(DEFAULT_LAYER_STYLE.extrusionHeightScale);
       setDraftExtrusionBase(DEFAULT_LAYER_STYLE.extrusionBase);
+      setDraftExtrusionBaseProperty(DEFAULT_LAYER_STYLE.extrusionBaseProperty);
+      setDraftExtrusionBaseScale(DEFAULT_LAYER_STYLE.extrusionBaseScale);
+      setDraftBaseExpression(DEFAULT_LAYER_STYLE.extrusionBaseExpression);
+      setDraftExtrusionFloorHeight(DEFAULT_LAYER_STYLE.extrusionFloorHeight);
       setDraftAdvancedExtrusionEnabled(DEFAULT_LAYER_STYLE.extrusionAdvancedStyleEnabled);
       setVectorStyleError(null);
       setExtrusionError(null);
       return;
     }
 
+    setDraftLayerId(layer.id);
     setDraftBeforeId(layer.beforeId ?? "");
     setDraftColorExpression(styleValue(layer.style, "extrusionColorExpression"));
     setDraftHeightExpression(styleValue(layer.style, "extrusionHeightExpression"));
@@ -172,6 +191,10 @@ export function useStylePanelDrafts(
     setDraftExtrusionHeightProperty(styleValue(layer.style, "extrusionHeightProperty"));
     setDraftExtrusionHeightScale(styleValue(layer.style, "extrusionHeightScale"));
     setDraftExtrusionBase(styleValue(layer.style, "extrusionBase"));
+    setDraftExtrusionBaseProperty(styleValue(layer.style, "extrusionBaseProperty"));
+    setDraftExtrusionBaseScale(styleValue(layer.style, "extrusionBaseScale"));
+    setDraftBaseExpression(styleValue(layer.style, "extrusionBaseExpression"));
+    setDraftExtrusionFloorHeight(styleValue(layer.style, "extrusionFloorHeight"));
     setDraftAdvancedExtrusionEnabled(styleValue(layer.style, "extrusionAdvancedStyleEnabled"));
     setVectorStyleError(null);
     setExtrusionError(null);
@@ -180,6 +203,10 @@ export function useStylePanelDrafts(
     layer?.id,
     layer?.style.extrusionAdvancedStyleEnabled,
     layer?.style.extrusionBase,
+    layer?.style.extrusionBaseExpression,
+    layer?.style.extrusionBaseProperty,
+    layer?.style.extrusionBaseScale,
+    layer?.style.extrusionFloorHeight,
     layer?.style.extrusionColor,
     layer?.style.extrusionColorExpression,
     layer?.style.extrusionHeightProperty,
@@ -204,6 +231,10 @@ export function useStylePanelDrafts(
   // graduated colors load field A.
   useEffect(() => {
     if (!layer) return;
+    // Wait until draftVectorStyleMode/draftVectorStyleProperty have been
+    // re-seeded for this layer so switching layers never fires a wasted DuckDB
+    // query with the previous layer's attribute name.
+    if (draftLayerId !== layer.id) return;
     const usesDuckDbVector = layer.metadata.sourceKind === "maplibre-gl-vector";
     const usesVectorTiles =
       layer.type === "vector-tiles" || layer.type === "pmtiles" || layer.type === "mbtiles";
@@ -328,6 +359,7 @@ export function useStylePanelDrafts(
       cancelled = true;
     };
   }, [
+    draftLayerId,
     draftVectorStyleMode,
     draftVectorStyleProperty,
     layer?.geojson,
@@ -522,6 +554,14 @@ export function useStylePanelDrafts(
     setDraftExtrusionHeightScale,
     draftExtrusionBase,
     setDraftExtrusionBase,
+    draftExtrusionBaseProperty,
+    setDraftExtrusionBaseProperty,
+    draftExtrusionBaseScale,
+    setDraftExtrusionBaseScale,
+    draftBaseExpression,
+    setDraftBaseExpression,
+    draftExtrusionFloorHeight,
+    setDraftExtrusionFloorHeight,
     draftAdvancedExtrusionEnabled,
     setDraftAdvancedExtrusionEnabled,
     vectorStyleError,

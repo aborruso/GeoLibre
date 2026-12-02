@@ -2,6 +2,10 @@ import {
   DEFAULT_LAYER_STYLE,
   isHexColor,
   parseJsonExpression,
+  STROKE_DASH_PRESETS,
+  strokeBlurValue,
+  strokeDashValue,
+  strokeOpacityValue,
   styleValue,
   type GeoLibreLayer,
   type LayerStyle,
@@ -92,12 +96,44 @@ function option(name: string, value: string): string {
   return `<Option name="${name}" type="QString" value="${xmlEscape(value)}"/>`;
 }
 
+/**
+ * QGIS pen styles (`line_style` / `outline_style`) and the dash pattern each
+ * draws, in multiples of the line width, the unit Qt pens and MapLibre's
+ * `line-dasharray` share. Shared with the QML importer so the two directions
+ * agree.
+ */
+export const QGIS_PEN_STYLE_DASH: Readonly<Record<string, readonly number[]>> = {
+  solid: [],
+  dash: STROKE_DASH_PRESETS.dashed,
+  dot: STROKE_DASH_PRESETS.dotted,
+  "dash dot": STROKE_DASH_PRESETS["dash-dot"],
+  "dash dot dot": [4, 2, 1, 2, 1, 2],
+};
+
+/** The QGIS pen style drawing exactly `dash`, or `null` when none does. */
+function qgisPenStyle(dash: readonly number[] | null): string | null {
+  if (!dash) return "solid";
+  for (const [name, pattern] of Object.entries(QGIS_PEN_STYLE_DASH)) {
+    if (
+      pattern.length === dash.length &&
+      pattern.every((length, index) => length === dash[index])
+    ) {
+      return name;
+    }
+  }
+  return null;
+}
+
 /** The fill/stroke/marker fields a symbol layer draws with. */
 interface SymbolPaint {
   fillColor: string;
   fillOpacity: number;
   strokeColor: string;
   strokeWidth: number;
+  /** Stroke opacity (0..1), folded into the outline and line color alpha. */
+  strokeOpacity: number;
+  /** Dash pattern in multiples of the stroke width, or `null` for a solid line. */
+  strokeDash: number[] | null;
   markerShape: string;
   markerSize: number;
 }
@@ -112,6 +148,8 @@ function basePaint(style: LayerStyle): SymbolPaint {
     fillOpacity: styleValue(style, "fillOpacity"),
     strokeColor: styleValue(style, "strokeColor"),
     strokeWidth: styleValue(style, "strokeWidth"),
+    strokeOpacity: strokeOpacityValue(style),
+    strokeDash: strokeDashValue(style),
     markerShape: markerEnabled ? styleValue(style, "markerShape") : "circle",
     markerSize: markerEnabled
       ? styleValue(style, "markerSize")
@@ -150,10 +188,12 @@ function symbolXml(
       '<layer class="SimpleFill" enabled="1" locked="0" pass="0">',
       '<Option type="Map">',
       option("color", hexToRgba(color, paint.fillOpacity * opacity)),
-      option("outline_color", hexToRgba(paint.strokeColor, opacity)),
+      option("outline_color", hexToRgba(paint.strokeColor, paint.strokeOpacity * opacity)),
       option("outline_width", num(paint.strokeWidth)),
       option("outline_width_unit", "Pixel"),
-      option("outline_style", "solid"),
+      // A SimpleFill outline takes a pen style only, with no custom dash, so
+      // a pattern no pen style draws is exported as a plain dash.
+      option("outline_style", qgisPenStyle(paint.strokeDash) ?? "dash"),
       option("style", "solid"),
       "</Option>",
       "</layer>",
@@ -162,10 +202,10 @@ function symbolXml(
     layer = [
       '<layer class="SimpleLine" enabled="1" locked="0" pass="0">',
       '<Option type="Map">',
-      option("line_color", hexToRgba(color, opacity)),
+      option("line_color", hexToRgba(color, paint.strokeOpacity * opacity)),
       option("line_width", num(paint.strokeWidth)),
       option("line_width_unit", "Pixel"),
-      option("line_style", "solid"),
+      ...lineDashOptions(paint),
       option("capstyle", "round"),
       option("joinstyle", "round"),
       "</Option>",
@@ -189,7 +229,7 @@ function symbolXml(
       option("color", hexToRgba(color, paint.fillOpacity * opacity)),
       option("size", num(size)),
       option("size_unit", "Pixel"),
-      option("outline_color", hexToRgba(paint.strokeColor, opacity)),
+      option("outline_color", hexToRgba(paint.strokeColor, paint.strokeOpacity * opacity)),
       option("outline_width", num(paint.strokeWidth)),
       option("outline_width_unit", "Pixel"),
       option("outline_style", "solid"),
@@ -198,6 +238,28 @@ function symbolXml(
     ].join("");
   }
   return `${open}${layer}</symbol>`;
+}
+
+/**
+ * A SimpleLine's dash options: the matching pen style, or a custom dash for a
+ * pattern no pen style draws. A QGIS custom dash is in absolute lengths (here
+ * pixels, like the width), not multiples of the width, so it is scaled by it.
+ */
+function lineDashOptions(paint: SymbolPaint): string[] {
+  const penStyle = qgisPenStyle(paint.strokeDash);
+  if (penStyle || !paint.strokeDash) return [option("line_style", penStyle ?? "solid")];
+  // A zero-width line draws nothing, and a custom dash would scale to all
+  // zeros, which no importer can read back; a plain dash keeps it dashed.
+  if (paint.strokeWidth <= 0) return [option("line_style", "dash")];
+  return [
+    option("line_style", "dash"),
+    option("use_custom_dash", "1"),
+    option(
+      "customdash",
+      paint.strokeDash.map((length) => num(length * paint.strokeWidth)).join(";"),
+    ),
+    option("customdash_unit", "Pixel"),
+  ];
 }
 
 /** Pick the QGIS symbol geometry class from the layer's geometry profile. */
@@ -508,6 +570,14 @@ function ruleScaleAttributes(rule: VectorRule): string {
  * gets `checkstate="0"` (the QGIS rule checkbox); per-rule symbol overrides
  * (outline color/width, opacity, size) are folded into each rule's
  * symbol. The ELSE rule stays a top-level catch-all.
+ *
+ * Returns null when nothing could be exported, the ELSE rule is switched off,
+ * and at least one skipped rule draws on the map (it and its ancestors are
+ * switched on): the tree would draw nothing where the map draws something,
+ * so the caller exports a single symbol instead, as it does for categorized
+ * and graduated styles with no valid classes. When every skipped rule is
+ * switched off, or the only rule is a switched-off ELSE, the map draws
+ * nothing either and the tree is kept.
  */
 function ruleRenderer(
   geometry: SymbolGeometry,
@@ -515,7 +585,7 @@ function ruleRenderer(
   opacity: number,
   rules: VectorRule[],
   warnings: string[],
-): string {
+): string | null {
   const paint = basePaint(style);
   const symbols: string[] = [];
   const elseRule = rules.find((entry) => entry.isElse);
@@ -536,8 +606,11 @@ function ruleRenderer(
   }
 
   const emitted = new Set<string>();
-  const emitRule = (entry: VectorRule): string => {
+  // Whether a skipped rule is one the map draws, so skipping it loses features.
+  let skippedDrawn = false;
+  const emitRule = (entry: VectorRule, parentEnabled = true): string => {
     if (emitted.has(entry.id)) return "";
+    const drawn = parentEnabled && entry.enabled !== false;
     emitted.add(entry.id);
     const kids = childrenOf.get(entry.id) ?? [];
     const isGroup = kids.length > 0;
@@ -553,17 +626,23 @@ function ruleRenderer(
         warnings.push(
           `The rule "${entry.label || entry.filter}" uses a filter with no QGIS equivalent and was skipped.`,
         );
+        skippedDrawn ||= drawn;
         return "";
       }
       filterAttribute = ` filter="${xmlEscape(filter)}"`;
     }
-    const children = kids.map(emitRule).join("");
+    const children = kids.map((kid) => emitRule(kid, drawn)).join("");
+    // A group whose children were all skipped has nothing to draw, so it is
+    // skipped too (its children already warned) and cannot hide that the
+    // tree exports no drawable rule.
+    if (isGroup && !children) return "";
     let symbolAttribute = "";
     if (!isGroup) {
       if (!isHexColor(entry.color)) {
         warnings.push(
           `The rule "${entry.label || entry.filter}" has an invalid color and was skipped.`,
         );
+        skippedDrawn ||= drawn;
         return "";
       }
       const rulePaint = rulePaintFor(entry, paint, style);
@@ -579,7 +658,14 @@ function ruleRenderer(
     return children.length > 0 ? `<rule${attributes}>${children}</rule>` : `<rule${attributes}/>`;
   };
 
-  const ruleXml = roots.map(emitRule).join("");
+  const ruleXml = roots.map((entry) => emitRule(entry)).join("");
+  if (!ruleXml && skippedDrawn) {
+    if (elseRule?.enabled === false) return null;
+    // Only the catch-all exports, so QGIS draws every feature in its colour.
+    warnings.push(
+      "None of the rule-based renderer's rules could be exported; the layer is exported with only its ELSE rule, which draws every feature.",
+    );
+  }
   // The ELSE rule catches features no other rule matched; its color falls back
   // to the layer's single-symbol color for the geometry when the else rule has
   // no valid color.
@@ -658,6 +744,17 @@ export function buildQml(
       "The stroke width is in map units (meters); it is exported as a fixed pixel width.",
     );
   }
+  if (geometry !== "marker" && strokeBlurValue(style) > 0) {
+    warnings.push("The line blur has no QML equivalent; the lines are exported with sharp edges.");
+  }
+  if (geometry === "fill") {
+    const dash = strokeDashValue(style);
+    if (dash && !qgisPenStyle(dash)) {
+      warnings.push(
+        "A QGIS polygon outline takes only its built-in dash styles; the outline is exported with a plain dash.",
+      );
+    }
+  }
   if (styleValue(style, "proportionalSizeEnabled")) {
     warnings.push(
       "Proportional (attribute-driven) symbol size has no portable QML equivalent; a fixed size is exported instead.",
@@ -678,17 +775,31 @@ export function buildQml(
       ),
   ).length;
 
+  const rules = styleValue(style, "vectorRules");
+  const ruleXml =
+    mode === "rule-based" && rules.length > 0
+      ? ruleRenderer(geometry, style, opacity, rules, warnings)
+      : null;
+
   let renderer: string;
   if (mode === "categorized" && property && validCategorized > 0) {
     renderer = categorizedRenderer(geometry, style, opacity, property, stops, warnings);
   } else if (mode === "graduated" && property && validGraduated >= 2) {
     renderer = graduatedRenderer(geometry, style, opacity, property, stops, warnings);
-  } else if (mode === "rule-based" && styleValue(style, "vectorRules").length > 0) {
-    renderer = ruleRenderer(geometry, style, opacity, styleValue(style, "vectorRules"), warnings);
+  } else if (ruleXml) {
+    renderer = ruleXml;
   } else {
     if (mode === "expression") {
       warnings.push(
         "The custom color expression has no QML equivalent; the layer is exported with its fallback color.",
+      );
+    } else if (mode === "rule-based" && rules.length > 0) {
+      // Only reached when rules exist but none exported and ELSE is off. QGIS
+      // cannot express the skipped filters, so neither an empty tree nor a
+      // single symbol matches the map; the single symbol keeps the layer
+      // visible, as the flat export did, and says that it draws everything.
+      warnings.push(
+        "None of the rule-based renderer's rules could be exported; the layer is exported as a single symbol that draws every feature.",
       );
     } else if (mode === "categorized" || mode === "graduated" || mode === "rule-based") {
       warnings.push(

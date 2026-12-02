@@ -4,6 +4,8 @@ import {
   buildToolbarCommands,
   type ToolbarCommandContext,
 } from "../apps/geolibre-desktop/src/components/layout/toolbar/toolbar-commands";
+import { VECTOR_JOIN_TOOL_COMMANDS } from "../apps/geolibre-desktop/src/components/layout/toolbar/constants";
+import { VECTOR_TOOLS } from "../packages/processing/src/vector-tool-registry";
 import { IS_MAS_BUILD } from "../apps/geolibre-desktop/src/lib/build-flags";
 import { useCvdPreviewStore } from "../apps/geolibre-desktop/src/lib/cvd-preview-store";
 import { IS_STORE_BUILD } from "../apps/geolibre-desktop/src/lib/updates";
@@ -62,6 +64,9 @@ const FULL_REGISTRY_IDS = [
   "project.open-url",
   "project.save",
   "project.save-as",
+  "project.save-layer-edits",
+  "project.export-geojson-zip",
+  "project.export-feature-images",
   "project.share",
   "project.collaborate",
   "project.print-layout",
@@ -72,7 +77,9 @@ const FULL_REGISTRY_IDS = [
   "add.delimited-text",
   "add.cad",
   "add.gpx",
+  "add.geopdf",
   "add.landxml",
+  "add.indoorgml",
   "add.mbtiles",
   "add.xyz",
   "add.wms",
@@ -104,10 +111,12 @@ const FULL_REGISTRY_IDS = [
   "proc.modelBuilder",
   "proc.obiaWorkbench",
   "proc.batchTools",
+  "proc.ogcProcesses",
   "proc.segmentation",
   "proc.objectDetection",
   "proc.segmentEverything",
   "proc.lineOfSight",
+  "proc.cogoTrace",
   "proc.conversion.vector-to-geoparquet",
   "proc.conversion.vector-to-flatgeobuf",
   "proc.conversion.vector-to-shapefile",
@@ -129,6 +138,7 @@ const FULL_REGISTRY_IDS = [
   "proc.vector.difference",
   "proc.vector.union",
   "proc.vector.spatial-join",
+  "proc.vector.summarize-within",
   "proc.vector.attribute-join",
   "proc.vector.select-by-value",
   "proc.vector.select-by-location",
@@ -143,6 +153,11 @@ const FULL_REGISTRY_IDS = [
   "proc.vector.dggs-grid",
   "proc.vector.dggs-bin",
   "proc.vector.dggs-compact",
+  "proc.vector.create-routes",
+  "proc.vector.locate-features-along-routes",
+  "proc.vector.dynamic-segmentation",
+  "proc.vector.fix-polygon-overlaps",
+  "proc.vector.fill-polygon-gaps",
   "proc.raster.hillshade",
   "proc.raster.slope",
   "proc.raster.aspect",
@@ -159,6 +174,15 @@ const FULL_REGISTRY_IDS = [
   "proc.raster.reclassify",
   "proc.raster.mosaic",
   "proc.raster.focal",
+  "proc.raster.change-difference",
+  "proc.raster.ndvi-change",
+  "proc.raster.transition-matrix",
+  "proc.raster.sar-db",
+  "proc.raster.speckle-filter",
+  "proc.raster.sar-rgb",
+  "proc.raster.flood-map",
+  "proc.raster.cut-fill",
+  "proc.raster.building-shadows",
   "proc.georeferencer",
   "proc.planetary-computer",
   "proc.earth-engine",
@@ -201,6 +225,7 @@ const FULL_REGISTRY_IDS = [
   "view.color-vision.tritanopia",
   "view.color-vision.achromatopsia",
   "view.color-vision.off",
+  "view.offscreen-feature-arrows",
   "help.shortcuts",
   "help.website",
   "help.github",
@@ -243,6 +268,7 @@ describe("buildToolbarCommands", () => {
       "proc.objectDetection",
       "proc.segmentEverything",
       "proc.lineOfSight",
+      "proc.cogoTrace",
       "control.turn-by-turn",
       "proc.earth-engine",
     ]) {
@@ -258,6 +284,7 @@ describe("buildToolbarCommands", () => {
             "proc.objectDetection",
             "proc.segmentEverything",
             "proc.lineOfSight",
+            "proc.cogoTrace",
             "control.turn-by-turn",
             "proc.earth-engine",
           ].includes(id),
@@ -288,12 +315,13 @@ describe("buildToolbarCommands", () => {
     ]);
   });
 
-  it("opens the Georeferencer, Field Collection, GPS Tracking, and Settings → Interface", () => {
+  it("opens the Georeferencer, OGC Processes, Field Collection, GPS Tracking, and Settings → Interface", () => {
     const calls: string[] = [];
     const record = (name: string) => (open?: unknown) => calls.push(`${name}:${String(open)}`);
     const commands = buildToolbarCommands(
       context({
         setGeoreferencerOpen: record("georeferencer"),
+        setOgcProcessesOpen: record("ogcProcesses"),
         setFieldCollectionOpen: record("fieldCollection"),
         setGpsTrackingOpen: record("gpsTracking"),
         onSimplifyInterface: () => calls.push("simplifyInterface"),
@@ -301,6 +329,7 @@ describe("buildToolbarCommands", () => {
     );
     for (const id of [
       "proc.georeferencer",
+      "proc.ogcProcesses",
       "control.field-collection",
       "control.gps-tracking",
       "settings.simplify-interface",
@@ -309,6 +338,7 @@ describe("buildToolbarCommands", () => {
     }
     assert.deepEqual(calls, [
       "georeferencer:true",
+      "ogcProcesses:true",
       "fieldCollection:true",
       "gpsTracking:true",
       "simplifyInterface",
@@ -344,5 +374,24 @@ describe("buildToolbarCommands", () => {
       context({ isPluginEngineSupported: () => false }),
     ).filter((entry) => entry.id === "plugin.demo");
     assert.equal(command?.disabledReason, "renderer.pluginUnsupported");
+  });
+});
+
+describe("Processing menu Join group", () => {
+  it("lists the join tools in menu order", () => {
+    assert.deepEqual(
+      VECTOR_JOIN_TOOL_COMMANDS.map(({ kind }) => kind),
+      ["spatial-join", "summarize-within", "attribute-join"],
+    );
+  });
+
+  it("matches the registry's Join group", () => {
+    const registryJoin = VECTOR_TOOLS.filter((tool) => tool.group === "Join").map(
+      (tool) => tool.id,
+    );
+    assert.deepEqual(
+      VECTOR_JOIN_TOOL_COMMANDS.map(({ kind }) => kind).sort(),
+      [...registryJoin].sort(),
+    );
   });
 });

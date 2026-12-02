@@ -3,6 +3,7 @@ import assert from "node:assert/strict";
 import { describe, it } from "node:test";
 import { createElement } from "react";
 import type { FeatureCollection } from "geojson";
+import { STROKE_DASH_PRESETS } from "@geolibre/core";
 import { geojsonLayer } from "./helpers/layer-fixtures";
 
 // Loaded after the harness so its CSS imports and Vite globals are handled.
@@ -142,6 +143,31 @@ describe("StylePanel", () => {
     assert.equal(style("blocks").fillOpacity, 0.25);
   });
 
+  it("drops Custom once a preset is applied elsewhere while the custom field is open", () => {
+    selectPolygonLayer();
+    renderStylePanel();
+
+    fireEvent.change(screen.getByLabelText("Line style"), { target: { value: "custom" } });
+    assert.equal((screen.getByLabelText("Line style") as HTMLSelectElement).value, "custom");
+
+    act(() => {
+      useAppStore.getState().setLayerStyle("blocks", {
+        strokeDash: [...STROKE_DASH_PRESETS.dotted],
+      });
+    });
+
+    assert.equal((screen.getByLabelText("Line style") as HTMLSelectElement).value, "dotted");
+
+    // Custom was opened for the dashed seed; applying Dashed again from
+    // elsewhere shows Dashed, not the stale Custom.
+    act(() => {
+      useAppStore.getState().setLayerStyle("blocks", {
+        strokeDash: [...STROKE_DASH_PRESETS.dashed],
+      });
+    });
+    assert.equal((screen.getByLabelText("Line style") as HTMLSelectElement).value, "dashed");
+  });
+
   it("steps stroke width with the increase button", () => {
     selectPolygonLayer();
     const before = style("blocks").strokeWidth;
@@ -213,7 +239,7 @@ describe("StylePanel", () => {
     fireEvent.click(screen.getByRole("button", { name: "Open expression builder" }));
 
     const dialog = screen.getByRole("dialog");
-    within(dialog).getByText("Expression Builder");
+    within(dialog).getByText("Expression builder");
     const expression = '["case", [">", ["get", "height"], 50], "#ff0000", "#0000ff"]';
     fireEvent.change(within(dialog).getByLabelText("Expression"), {
       target: { value: expression },

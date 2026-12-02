@@ -8,7 +8,7 @@ notebook scripting bridge: it forwards commands to the running GeoLibre app.
 
 Scope: this client speaks GeoLibre's **scripting bridge** (the same
 ``createScriptingHandlers`` surface used by the in-app Python console). That is a
-focused map-control API — camera, layers, styling, GeoJSON, processing — and is
+focused map-control API — camera, layers, styling, GeoJSON, rasters, processing — and is
 intentionally a smaller surface than the full ``geolibre`` PyPI widget (which
 mutates a whole project model and renders its own app). Marker/choropleth helpers
 here build GeoJSON and add it through the same layer command, so no extra bridge
@@ -51,11 +51,12 @@ Usage::
 Canonical source: ``backend/geolibre_server/notebook_client.py``. The web build
 copies it into the JupyterLite contents (see ``scripts/build-jupyterlite.mjs``)
 and the desktop launcher copies it onto the kernel's import path
-(``src-tauri/src/lib.rs``); keep those copies in sync with this file.
+(``src-tauri/src/jupyter.rs``); keep those copies in sync with this file.
 """
 
 from __future__ import annotations
 
+import base64
 import json
 import os
 import sys
@@ -84,14 +85,22 @@ __all__ = [
 _RELAY_URL_ENV = "GEOLIBRE_RELAY_URL"
 _RELAY_TOKEN_ENV = "GEOLIBRE_RELAY_TOKEN"
 
-# Loopback round-trip to the local app. Short: a hung relay must not stall a
-# notebook, and the caller only loses a fire-and-forget command.
-#
-# Read-back calls wait one second longer than this (see _request_from_relay), so
-# they stay above the relay's own RESULT_TIMEOUT_SECONDS (5.0, in
-# geolibre_server/jupyter_relay.py) and surface its precise 504 rather than
-# timing out here first. Keep the two in step if either moves.
+# Cheap fire-and-forget POSTs retain a short transport deadline. Correlated
+# requests use the same per-method budgets as the relay, with one extra second
+# for its precise 504 response to arrive before the kernel socket expires.
 _RELAY_TIMEOUT_SECONDS = 5.0
+# This client is also copied as a standalone geolibre module into kernels and
+# JupyterLite, where the sidecar package is unavailable. A drift test keeps
+# this dependency-free map aligned with geolibre_server.relay_protocol.
+_METHOD_RESULT_TIMEOUT_SECONDS: dict[str, float] = {
+    "runAlgorithm": 30 * 60.0,
+    "runWhiteboxTool": 30 * 60.0,
+    "runModelBuilder": 60 * 60.0,
+    "addRasterBytes": 120.0,
+    "addGeoJsonLayer": 60.0,
+    "getLayerFeatures": 60.0,
+    "toImage": 60.0,
+}
 
 _NOT_CONNECTED_HINT = (
     "The command was not delivered to a GeoLibre map. Open GeoLibre Desktop and "
@@ -225,17 +234,28 @@ def _relay_request(url: str, message: dict[str, Any]) -> urllib.request.Request:
 
 
 def _request_from_relay(url: str, method: str, params: dict[str, Any] | None = None) -> Any:
-    """Run one scripting command and return its correlated result."""
+    """Run one scripting command with the relay's method-specific result budget.
+
+    Args:
+        url: The local relay endpoint.
+        method: The scripting command name.
+        params: The command parameters, or None.
+
+    Returns:
+        The correlated command's result value.
+    """
+    wait_seconds = _METHOD_RESULT_TIMEOUT_SECONDS.get(method, _RELAY_TIMEOUT_SECONDS)
     message = {
         "type": "geolibre:command",
         "requestId": uuid.uuid4().hex,
         "method": method,
         "params": params or {},
+        "timeoutSeconds": wait_seconds,
     }
     request = _relay_request(url, message)
     try:
         with urllib.request.urlopen(  # noqa: S310 - see above
-            request, timeout=_RELAY_TIMEOUT_SECONDS + 1
+            request, timeout=wait_seconds + 1
         ) as response:
             payload = json.loads(response.read().decode("utf-8"))
     except urllib.error.HTTPError as error:
@@ -244,7 +264,7 @@ def _request_from_relay(url: str, method: str, params: dict[str, Any] | None = N
         # (400 malformed, 409 duplicate id) are bugs and stay loud.
         if error.code == 504:
             raise GeoLibreTimeoutError(
-                f"GeoLibre did not return a result within {_RELAY_TIMEOUT_SECONDS:.0f}s. "
+                f"GeoLibre did not return a result within {wait_seconds:.0f}s. "
                 "The command is still running in the app."
             ) from error
         raise RuntimeError(f"GeoLibre read-back failed: {_relay_failure_reason(error)}") from error
@@ -332,7 +352,11 @@ def is_connected() -> bool:
 
 
 def _send(
-    method: str, params: dict[str, Any] | None = None, *, known_failure: str | None = None
+    method: str,
+    params: dict[str, Any] | None = None,
+    *,
+    known_failure: str | None = None,
+    stacklevel: int = 3,
 ) -> None:
     """Post one scripting command to the host GeoLibre app.
 
@@ -351,6 +375,8 @@ def _send(
             already established. Skips the relay POST — which would only wait out
             a second timeout against an endpoint just proven unresponsive — and
             goes straight to the display transport, warning with this reason.
+        stacklevel: The warning's stack level. The default points at the user's
+            cell when a HostMap method calls this directly.
     """
     message = {
         "type": "geolibre:command",
@@ -370,12 +396,12 @@ def _send(
         # postMessage, and this notebook may be embedded in its Notebook panel.
         _post_message_via_display(message)
         reason = error or "no GeoLibre window is connected to this Jupyter server"
-        # stacklevel=3: HostMap method -> _send -> the user's cell, so the warning
+        # By default HostMap method -> _send -> the user's cell, so the warning
         # points at their code (and repeats in each new cell rather than once).
         warnings.warn(
             f"GeoLibre: {reason}. {_NOT_CONNECTED_HINT}",
             GeoLibreNotConnectedWarning,
-            stacklevel=3,
+            stacklevel=stacklevel,
         )
         return
 
@@ -386,7 +412,7 @@ def _send(
             "so map commands can only be delivered when the notebook is rendered "
             f"inside the app's Notebook panel. {_NOT_CONNECTED_HINT}",
             GeoLibreNotConnectedWarning,
-            stacklevel=3,
+            stacklevel=stacklevel,
         )
 
 
@@ -450,6 +476,20 @@ def _points_to_featurecollection(points: Iterable[Any]) -> dict[str, Any]:
             lng, lat = point[0], point[1]
             features.append(_point_feature(lng, lat))
     return {"type": "FeatureCollection", "features": features}
+
+
+def _raster_options(
+    colormap: str | None, rescale: Sequence[float] | None, options: dict[str, Any]
+) -> dict[str, Any]:
+    """Merge the raster display keywords into one command options dict."""
+    merged = dict(options)
+    if colormap is not None:
+        merged["colormap"] = colormap
+    if rescale is not None:
+        if len(rescale) != 2:
+            raise ValueError("rescale must be a (min, max) pair")
+        merged["rescaleMin"], merged["rescaleMax"] = float(rescale[0]), float(rescale[1])
+    return merged
 
 
 class HostMap:
@@ -546,13 +586,26 @@ class HostMap:
             "geojson": _to_featurecollection(data),
             "style": dict(style),
         }
+        return self._add_layer("addGeoJsonLayer", params)
+
+    def _add_layer(self, method: str, params: dict[str, Any]) -> str | None:
+        """Send a command that adds a layer, returning its id when one can be read.
+
+        Args:
+            method: The scripting command name.
+            params: The command's parameters.
+
+        Returns:
+            The new layer's id on desktop, or None when it is unavailable (see
+            :meth:`add_geojson`).
+        """
         # Desktop kernels have a correlated request/reply relay, so return the
         # new layer id. JupyterLite retains its display/postMessage transport,
         # where a synchronous Python call cannot wait on the browser event loop.
         url = _relay_url()
         if url is not None:
             try:
-                value = _request_from_relay(url, "addGeoJsonLayer", params)
+                value = _request_from_relay(url, method, params)
             except GeoLibreNotConnectedError as error:
                 # Nothing ran. Every other mutation degrades to the display
                 # transport here (which still reaches the embedded Notebook
@@ -564,20 +617,19 @@ class HostMap:
                 # answer; passing it through skips a second POST that would wait
                 # out another full timeout, keeping this no worse than the single
                 # attempt every other mutation makes.
-                _send("addGeoJsonLayer", params, known_failure=error.relay_reason)
+                _send(method, params, known_failure=error.relay_reason, stacklevel=4)
                 return None
             except GeoLibreTimeoutError as error:
                 # A window DID take this command — a big FeatureCollection can
                 # outrun the relay's result timeout — and is probably still
                 # adding the layer. Re-sending would add it twice, so give up on
                 # the id alone and say what happened.
-                # stacklevel=2, not the 3 _send uses: this warn() is already in
-                # the HostMap method, so the user's cell is one frame up, not two.
+                # stacklevel=3: _add_layer -> the add_* method -> the user's cell.
                 warnings.warn(
                     f"GeoLibre: {error} The layer is most likely being added; "
                     "its id is unavailable. Use list_layers() to find it.",
                     GeoLibreTimeoutWarning,
-                    stacklevel=2,
+                    stacklevel=3,
                 )
                 return None
             if not isinstance(value, str) or not value:
@@ -585,8 +637,90 @@ class HostMap:
                 # later set_style/remove_layer call could ever resolve.
                 raise RuntimeError(f"GeoLibre returned an unexpected layer id: {value!r}")
             return value
-        _send("addGeoJsonLayer", params)
+        _send(method, params, stacklevel=4)
         return None
+
+    def add_tile_layer(self, url: str, name: str = "Tile layer", **options: Any) -> str | None:
+        """Add an XYZ raster tile layer.
+
+        Args:
+            url: Tile URL template with ``{z}``, ``{x}`` and ``{y}``.
+            name: Layer display name.
+            **options: Source options such as ``attribution``, ``opacity``,
+                ``bounds`` (``[west, south, east, north]``), ``minzoom`` and
+                ``maxzoom``.
+
+        Returns:
+            The new layer's id, or None when it is unavailable (see
+            :meth:`add_geojson`).
+        """
+        return self._add_layer("addTileLayer", {"name": name, "url": url, "options": options})
+
+    def add_cog(
+        self,
+        url: str,
+        name: str = "COG",
+        *,
+        colormap: str | None = None,
+        rescale: Sequence[float] | None = None,
+        **options: Any,
+    ) -> str | None:
+        """Add a Cloud Optimized GeoTIFF that the app reads from a URL.
+
+        Args:
+            url: The COG's http(s) URL. The server must allow cross-origin reads.
+            name: Layer display name.
+            colormap: Colormap name for a single-band raster, e.g. ``"terrain"``.
+            rescale: The ``(min, max)`` value range mapped onto the colormap.
+            **options: Other display options: ``bands`` (e.g. ``"1,2,3"``),
+                ``nodata``, ``opacity``, ``zoomTo``, ``engine`` and
+                ``beforeLayerId``. Other names are ignored.
+
+        Returns:
+            The new layer's id, or None when it is unavailable (see
+            :meth:`add_geojson`).
+        """
+        return self._add_layer(
+            "addCogLayer",
+            {"name": name, "url": url, "options": _raster_options(colormap, rescale, options)},
+        )
+
+    def add_raster(
+        self,
+        data: bytes,
+        name: str = "Raster",
+        *,
+        colormap: str | None = None,
+        rescale: Sequence[float] | None = None,
+        **options: Any,
+    ) -> str | None:
+        """Add a GeoTIFF held in memory, such as an analysis result.
+
+        The bytes travel through the notebook bridge, so keep them to a few
+        megabytes. Use :meth:`add_cog` for a large raster that has a URL.
+
+        Args:
+            data: The GeoTIFF file's bytes.
+            name: Layer display name.
+            colormap: Colormap name for a single-band raster, e.g. ``"viridis"``.
+            rescale: The ``(min, max)`` value range mapped onto the colormap.
+            **options: Other display options: ``nodata``, ``opacity``, ``zoomTo``
+                and ``beforeLayerId``. Other names are ignored.
+
+        Returns:
+            The new layer's id, or None when it is unavailable (see
+            :meth:`add_geojson`).
+        """
+        if not isinstance(data, (bytes, bytearray, memoryview)):
+            raise TypeError("add_raster() needs GeoTIFF bytes, not a raw array")
+        return self._add_layer(
+            "addRasterBytes",
+            {
+                "name": name,
+                "data": base64.b64encode(bytes(data)).decode("ascii"),
+                "options": _raster_options(colormap, rescale, options),
+            },
+        )
 
     def add_marker(
         self, lng: float, lat: float, *, name: str = "Marker", **properties: Any
@@ -634,6 +768,15 @@ class HostMap:
         logs/result-layer ids are not available here.)
         """
         _send("runAlgorithm", {"id": algorithm_id, "params": dict(params)})
+
+    def run_whitebox_tool(self, tool_id: str, **params: Any) -> None:
+        """Run a Whitebox tool in the app through WebAssembly.
+
+        Pass a layer id for an input-layer parameter, and a ``.tif`` name for a
+        raster ``output``. Result layers are added to the map. (Fire-and-forget,
+        like :meth:`run_algorithm`.)
+        """
+        _send("runWhiteboxTool", {"id": tool_id, "params": dict(params)})
 
     def run_model_builder(self, graph: dict[str, Any]) -> None:
         """Run a complete Model Builder graph in the host app.

@@ -1,7 +1,17 @@
-import { shouldZoomToNewLayers, detectNonGeographicCoordinates, useAppStore } from "@geolibre/core";
+import {
+  pinVectorDataset,
+  shouldZoomToNewLayers,
+  detectNonGeographicCoordinates,
+  unionLonLatExtents,
+  unpinVectorDataset,
+  useAppStore,
+} from "@geolibre/core";
 import type { MapEngine } from "@geolibre/map";
 import { getLayerBounds } from "@geolibre/map";
-import { addRasterToMap, setKmlFileImportHandler, TIME_SLIDER_PLUGIN_ID } from "@geolibre/plugins";
+import { addRasterToMap } from "@geolibre/plugins/maplibre-raster";
+import { isRecoverableNonTiledRasterError } from "@geolibre/plugins/non-tiled-raster-error";
+import { setKmlFileImportHandler } from "@geolibre/plugins/maplibre-vector";
+import { TIME_SLIDER_PLUGIN_ID } from "@geolibre/plugins/plugin-ids";
 import type { TFunction } from "i18next";
 import { type Dispatch, type RefObject, type SetStateAction, useCallback, useEffect } from "react";
 import type { GeotaggedPhotoResult } from "../../lib/geotagged-photos";
@@ -91,119 +101,162 @@ export function useLayerImport({
       // Whether any time-tagged KML placemark layer was added, so the Time
       // Slider opens even when every frame already sits in a KML Folder group.
       let hasVectorTimeFrames = false;
+      // Pin every incoming out-of-store GeoArrow dataset handle across the whole
+      // batch so an early `addGeoJsonLayer` history sweep cannot reclaim datasets
+      // belonging to later layers in the same multi-file drop.
+      const batchDatasetIds: string[] = [];
       for (const layer of importedLayers) {
-        if (layer.path) lastSourcePath = layer.path;
-        if (isLoadedKmlSuperOverlay(layer)) {
-          lastLayerId = addTileLayer(layer.name || layerNameFromPath(layer.path), {
-            tiles: [layer.url],
-            type: "xyz",
-            tileSize: layer.tileSize,
-            bounds: layer.bounds,
-            minzoom: layer.minzoom,
-            maxzoom: layer.maxzoom,
-            metadata: {
-              sourceKind: "kml-super-overlay",
+        if ("datasetId" in layer && layer.datasetId) {
+          pinVectorDataset(layer.datasetId);
+          batchDatasetIds.push(layer.datasetId);
+        }
+      }
+      try {
+        for (const layer of importedLayers) {
+          if (layer.path) lastSourcePath = layer.path;
+          if (isLoadedKmlSuperOverlay(layer)) {
+            lastLayerId = addTileLayer(layer.name || layerNameFromPath(layer.path), {
+              tiles: [layer.url],
+              type: "xyz",
+              tileSize: layer.tileSize,
               bounds: layer.bounds,
-            },
-          });
-          recordSourceLayer(layer.path, lastLayerId);
-          continue;
-        }
-        // A KML/KMZ ground overlay becomes an image layer, not a vector one.
-        if (isLoadedImageOverlay(layer)) {
-          lastLayerId = addImageOverlayLayer(
-            // `||` (not `??`) so an empty name falls back to the path, matching
-            // the vector branch and the drop toast.
-            layer.name || layerNameFromPath(layer.path),
-            { url: layer.url, coordinates: layer.coordinates },
-            {
-              opacity: layer.opacity,
-              bounds: layer.bounds,
-              sourcePath: layer.path,
-              ...(layer.timeSpan ? { timeSpan: layer.timeSpan } : {}),
-              ...(layer.visible === false ? { visible: false } : {}),
-            },
-          );
-          recordSourceLayer(layer.path, lastLayerId);
-          if (layer.groupId) {
-            const ids = frameGroups.get(layer.groupId) ?? [];
-            ids.push(lastLayerId);
-            frameGroups.set(layer.groupId, ids);
+              minzoom: layer.minzoom,
+              maxzoom: layer.maxzoom,
+              metadata: {
+                sourceKind: "kml-super-overlay",
+                bounds: layer.bounds,
+              },
+            });
+            recordSourceLayer(layer.path, lastLayerId);
+            continue;
           }
-          continue;
-        }
-        // A KML/KMZ <Model> becomes a deck.gl scenegraph layer.
-        if (isLoadedModel(layer)) {
-          const modelLayer = buildKmlModelLayer(layer);
-          addLayer(modelLayer);
-          lastLayerId = modelLayer.id;
-          recordSourceLayer(layer.path, lastLayerId);
-          continue;
-        }
-        // `||` (not `??`) so an empty-string name falls back to the path, and
-        // matches the name shown in the drop confirmation toast.
-        const layerName = layer.name || layerNameFromPath(layer.path);
-        // A file that declares WGS84 but holds projected coordinates loads
-        // cleanly, lists in the Layers panel, and renders nowhere — the map
-        // simply never moves. Warn rather than fail: the data is readable and
-        // only the user knows its true CRS.
-        const offRange = detectNonGeographicCoordinates(layer.data);
-        if (offRange) {
-          nonGeographic.push(layerName);
-          console.warn(
-            `[GeoLibre] "${layerName}" declares geographic coordinates but its values are out of range ` +
-              `(max |x| ${Math.round(offRange.maxAbsX).toLocaleString()}, max |y| ${Math.round(
-                offRange.maxAbsY,
-              ).toLocaleString()} ` +
-              `over ${offRange.sampled.toLocaleString()} sampled coordinates). The file's CRS is almost certainly ` +
-              `mislabelled — reproject it, or correct its .prj/crs, and load it again.`,
-          );
-        }
-        lastLayerId = addGeoJsonLayer(layerName, layer.data, layer.path);
-        recordSourceLayer(layer.path, lastLayerId);
-        // Time-tagged KML placemarks are Time Slider frames, animated through
-        // the same `metadata.timeSpan` visibility toggling as ground overlays.
-        if (layer.timeSpan) {
-          const frameId = lastLayerId;
-          // `addGeoJsonLayer` starts every layer with empty metadata.
-          useAppStore.getState().updateLayer(frameId, {
-            metadata: { timeSpan: layer.timeSpan },
-            ...(layer.visible === false ? { visible: false } : {}),
-          });
-          hasVectorTimeFrames = true;
-          // Frames outside any KML Folder are gathered into one group named
-          // after their file below; foldered frames already sit in their
-          // Folder groups.
-          if (layer.groupId && !layer.groupPath?.length) {
-            const group = placemarkFrameGroups.get(layer.groupId) ?? {
-              name: layerNameFromPath(layer.path),
-              ids: [],
-            };
-            group.ids.push(frameId);
-            placemarkFrameGroups.set(layer.groupId, group);
-          }
-        }
-        if (layer.path) {
-          const sourceIds = layerIdsBySource.get(layer.path) ?? [];
-          sourceIds.push(lastLayerId);
-          layerIdsBySource.set(layer.path, sourceIds);
-        }
-        if (layer.groupPath?.length) {
-          let parentId: string | null = null;
-          const pathParts: string[] = [];
-          for (const folderName of layer.groupPath) {
-            pathParts.push(folderName);
-            const key = `${layer.path}\0${pathParts.join("\0")}`;
-            let groupId = kmlGroups.get(key);
-            if (!groupId) {
-              groupId = addLayerGroup(folderName);
-              if (parentId) moveLayerGroupToGroup(groupId, parentId);
-              kmlGroups.set(key, groupId);
+          // A KML/KMZ ground overlay becomes an image layer, not a vector one.
+          if (isLoadedImageOverlay(layer)) {
+            lastLayerId = addImageOverlayLayer(
+              // `||` (not `??`) so an empty name falls back to the path, matching
+              // the vector branch and the drop toast.
+              layer.name || layerNameFromPath(layer.path),
+              { url: layer.url, coordinates: layer.coordinates },
+              {
+                opacity: layer.opacity,
+                bounds: layer.bounds,
+                sourcePath: layer.path,
+                ...(layer.timeSpan ? { timeSpan: layer.timeSpan } : {}),
+                ...(layer.visible === false ? { visible: false } : {}),
+              },
+            );
+            recordSourceLayer(layer.path, lastLayerId);
+            if (layer.groupId) {
+              const ids = frameGroups.get(layer.groupId) ?? [];
+              ids.push(lastLayerId);
+              frameGroups.set(layer.groupId, ids);
             }
-            parentId = groupId;
+            continue;
           }
-          if (parentId) moveLayerToGroup(lastLayerId, parentId);
+          // A KML/KMZ <Model> becomes a deck.gl scenegraph layer.
+          if (isLoadedModel(layer)) {
+            const modelLayer = buildKmlModelLayer(layer);
+            addLayer(modelLayer);
+            lastLayerId = modelLayer.id;
+            recordSourceLayer(layer.path, lastLayerId);
+            continue;
+          }
+          // `||` (not `??`) so an empty-string name falls back to the path, and
+          // matches the name shown in the drop confirmation toast.
+          const layerName = layer.name || layerNameFromPath(layer.path);
+          // A file that declares WGS84 but holds projected coordinates loads
+          // cleanly, lists in the Layers panel, and renders nowhere — the map
+          // simply never moves. Warn rather than fail: the data is readable and
+          // only the user knows its true CRS.
+          const offRange = detectNonGeographicCoordinates(layer.data);
+          if (offRange) {
+            nonGeographic.push(layerName);
+            console.warn(
+              `[GeoLibre] "${layerName}" declares geographic coordinates but its values are out of range ` +
+                `(max |x| ${Math.round(offRange.maxAbsX).toLocaleString()}, max |y| ${Math.round(
+                  offRange.maxAbsY,
+                ).toLocaleString()} ` +
+                `over ${offRange.sampled.toLocaleString()} sampled coordinates). The file's CRS is almost certainly ` +
+                `mislabelled — reproject it, or correct its .prj/crs, and load it again.`,
+            );
+          }
+          lastLayerId = addGeoJsonLayer(
+            layerName,
+            layer.data,
+            layer.path,
+            null,
+            layer.datasetId ? { datasetId: layer.datasetId } : undefined,
+          );
+          recordSourceLayer(layer.path, lastLayerId);
+          // Loader-supplied presentation (an IMDF import's stacked floors and
+          // floor picker links). `addGeoJsonLayer` picks the default style, so
+          // the overrides are merged over it rather than replacing it.
+          if (
+            layer.style ||
+            layer.levelFilter ||
+            layer.filterExpression ||
+            layer.sourceEntry ||
+            layer.visible === false
+          ) {
+            const added = useAppStore.getState().layers.find((item) => item.id === lastLayerId);
+            if (added) {
+              useAppStore.getState().updateLayer(lastLayerId, {
+                ...(layer.sourceEntry
+                  ? { metadata: { ...added.metadata, sourceEntry: layer.sourceEntry } }
+                  : {}),
+                ...(layer.style ? { style: { ...added.style, ...layer.style } } : {}),
+                ...(layer.levelFilter ? { levelFilter: layer.levelFilter } : {}),
+                ...(layer.filterExpression ? { filterExpression: layer.filterExpression } : {}),
+                ...(layer.visible === false && !layer.timeSpan ? { visible: false } : {}),
+              });
+            }
+          }
+          // Time-tagged KML placemarks are Time Slider frames, animated through
+          // the same `metadata.timeSpan` visibility toggling as ground overlays.
+          if (layer.timeSpan) {
+            const frameId = lastLayerId;
+            // `addGeoJsonLayer` starts every layer with empty metadata.
+            useAppStore.getState().updateLayer(frameId, {
+              metadata: { timeSpan: layer.timeSpan },
+              ...(layer.visible === false ? { visible: false } : {}),
+            });
+            hasVectorTimeFrames = true;
+            // Frames outside any KML Folder are gathered into one group named
+            // after their file below; foldered frames already sit in their
+            // Folder groups.
+            if (layer.groupId && !layer.groupPath?.length) {
+              const group = placemarkFrameGroups.get(layer.groupId) ?? {
+                name: layerNameFromPath(layer.path),
+                ids: [],
+              };
+              group.ids.push(frameId);
+              placemarkFrameGroups.set(layer.groupId, group);
+            }
+          }
+          if (layer.path) {
+            const sourceIds = layerIdsBySource.get(layer.path) ?? [];
+            sourceIds.push(lastLayerId);
+            layerIdsBySource.set(layer.path, sourceIds);
+          }
+          if (layer.groupPath?.length) {
+            let parentId: string | null = null;
+            const pathParts: string[] = [];
+            for (const folderName of layer.groupPath) {
+              pathParts.push(folderName);
+              const key = `${layer.path}\0${pathParts.join("\0")}`;
+              let groupId = kmlGroups.get(key);
+              if (!groupId) {
+                groupId = addLayerGroup(folderName);
+                if (parentId) moveLayerGroupToGroup(groupId, parentId);
+                kmlGroups.set(key, groupId);
+              }
+              parentId = groupId;
+            }
+            if (parentId) moveLayerToGroup(lastLayerId, parentId);
+          }
         }
+      } finally {
+        for (const datasetId of batchDatasetIds) unpinVectorDataset(datasetId);
       }
 
       setCrsWarning(
@@ -253,12 +306,9 @@ export function useLayerImport({
           .map(getLayerBounds)
           .filter((value): value is [number, number, number, number] => value !== null);
         if (bounds.length) {
-          mapControllerRef.current?.fitBounds([
-            Math.min(...bounds.map((value) => value[0])),
-            Math.min(...bounds.map((value) => value[1])),
-            Math.max(...bounds.map((value) => value[2])),
-            Math.max(...bounds.map((value) => value[3])),
-          ]);
+          // Short way round the antimeridian, not a plain min/max (GeoLibre#3469).
+          const combined = unionLonLatExtents(bounds);
+          if (combined) mapControllerRef.current?.fitBounds(combined);
           return;
         }
       }
@@ -357,12 +407,19 @@ export function useLayerImport({
       if (!rasters.length) return 0;
       const appAPI = createAppAPI(mapControllerRef);
       for (const raster of rasters) {
-        // `path` is present only for a desktop pick/drop; it is what lets a saved
-        // project reload the raster instead of dropping it (issue #1463).
-        await addRasterToMap(appAPI, raster.source, {
-          name: raster.name,
-          ...(raster.path ? { localPath: raster.path } : {}),
-        });
+        try {
+          // `path` is present only for a desktop pick/drop; it is what lets a saved
+          // project reload the raster instead of dropping it (issue #1463).
+          await addRasterToMap(appAPI, raster.source, {
+            name: raster.name,
+            ...(raster.path ? { localPath: raster.path } : {}),
+          });
+        } catch (error) {
+          // A striped GeoTIFF is handed to the convert-to-COG offer, which owns
+          // its layer from here. It is not a failed drop, and must not abort the
+          // files dropped with it (a KMZ dropped beside one was skipped).
+          if (!isRecoverableNonTiledRasterError(error)) throw error;
+        }
       }
       return rasters.length;
     },

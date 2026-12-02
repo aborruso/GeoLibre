@@ -172,10 +172,15 @@ async function setUpIdentifyOverContextSelection(page: Page): Promise<Camera> {
   await expect(page.getByTestId("attribute-table")).toBeVisible();
   // Free the full map surface: the Layers panel overlays the side the Identify
   // click has to reach. Collapse it before the camera is read, so its resize
-  // cannot be mistaken for a fit.
-  await page.getByRole("button", { name: "Collapse layers", exact: true }).click();
+  // cannot be mistaken for a fit. Scoped to the rail: the panel header's own
+  // collapse button carries the same name.
+  await page
+    .getByRole("complementary", { name: "Sidebar", exact: true })
+    .getByRole("button", { name: "Collapse Layers", exact: true })
+    .click();
 
-  await page.getByLabel("Zoom to selection").check();
+  await page.getByRole("button", { name: "More table actions", exact: true }).click();
+  await page.getByRole("menuitemcheckbox", { name: "Zoom to selection", exact: true }).click();
   await attributeRows(page).first().click();
   await expect(page.getByTestId("attribute-table-status")).toContainText("1 selected");
   await waitForCameraIdle(page);

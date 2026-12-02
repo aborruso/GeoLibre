@@ -26,7 +26,12 @@ import { browserSafeFileName, fileExtension, pathWithoutExtension } from "./path
 import { assertFeatureCollection, mergeFeatureCollections } from "./vector-shared";
 
 export async function parseGeoJsonText(text: string): Promise<FeatureCollection> {
-  const fc = assertFeatureCollection(JSON.parse(text));
+  return parseGeoJsonValue(JSON.parse(text));
+}
+
+/** Validate and normalize decoded GeoJSON without serializing it a second time. */
+export async function parseGeoJsonValue(value: unknown): Promise<FeatureCollection> {
+  const fc = assertFeatureCollection(value);
   // A projected GeoJSON declares a non-WGS84 CRS via a legacy top-level `crs`
   // member and carries raw projected coordinates MapLibre cannot render. When
   // one is present, reproject to WGS84 (the heavy DuckDB loader is pulled in
@@ -221,7 +226,7 @@ export async function parseDelimitedTextFile(
   options?: DuckDbVectorLoadOptions,
 ): Promise<FeatureCollection | null> {
   const name = browserSafeFileName(path);
-  const pickColumns = `Use Add Data → Delimited Text to choose the coordinate columns for ${name}.`;
+  const pickColumns = `Use Add data → Delimited text layer to choose the coordinate columns for ${name}.`;
   // Detect the delimiter and the coordinate columns from the header alone, so
   // this preflight neither parses nor even reads the body. parseDelimitedText-
   // Layer re-reads the header internally, so recovering the column names by

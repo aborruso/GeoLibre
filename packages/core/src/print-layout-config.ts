@@ -36,6 +36,52 @@ export interface PrintLayoutLegendEntry {
   color: string;
 }
 
+/** A furniture element the user can drag and resize on the layout canvas. */
+export type PrintLayoutMovableElement = "title" | "legend" | "scaleBar" | "northArrow" | "footer";
+
+/** Every {@link PrintLayoutMovableElement}, for validation. */
+export const PRINT_LAYOUT_MOVABLE_ELEMENTS: readonly PrintLayoutMovableElement[] = [
+  "title",
+  "legend",
+  "scaleBar",
+  "northArrow",
+  "footer",
+];
+
+/**
+ * How far a furniture element was moved from its automatic position: `dx` /
+ * `dy` as fractions of the page width / height, and a uniform `scale` about
+ * the element's anchor. Resolution independent, so the preview and every
+ * export DPI agree.
+ */
+export interface PrintLayoutElementOffset {
+  dx: number;
+  dy: number;
+  scale: number;
+}
+
+/** A map frame placed on the page: position and size as page fractions. */
+export interface PrintLayoutFrameBox {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+}
+
+/** How the map-frame coordinate grid labels its ticks. */
+export type PrintLayoutGridType = "dms" | "decimal" | "utm" | "mgrs";
+
+/** Basemaps the overview / inset map can draw. */
+export const PRINT_LAYOUT_INSET_BASEMAPS = [
+  "positron",
+  "liberty",
+  "bright",
+  "dark",
+  "fiord",
+  "osm",
+] as const;
+export type PrintLayoutInsetBasemap = (typeof PRINT_LAYOUT_INSET_BASEMAPS)[number];
+
 export interface PrintLayoutConfig {
   // Title block
   title: string;
@@ -60,9 +106,18 @@ export interface PrintLayoutConfig {
   customHeight: number;
   customUnit: "mm" | "px";
   pageMargin: "normal" | "narrow" | "none";
+  /** Colour of the page around the map: title block, footer row and margins. */
+  pageBackground: string;
+  /** Look of the panels over the map: white or dark. */
+  panelTheme: "light" | "dark";
   showPageBorder: boolean;
   pageBorderColor: string;
   pageBorderWidth: number;
+  /**
+   * Resolution PNG and PDF exports rasterize a paper page at. Screen-sized
+   * pages are exact pixels and ignore it.
+   */
+  exportDpi: PrintLayoutExportDpi;
 
   // Map frame
   mapBorderColor: string;
@@ -131,6 +186,32 @@ export interface PrintLayoutConfig {
   crs: string;
   revision: string;
 
+  // Overview / inset locator map
+  showInset: boolean;
+  insetBasemap: PrintLayoutInsetBasemap;
+  /** Zoom levels the inset sits out from the main frame's fitted zoom (<= 0). */
+  insetZoomOffset: number;
+  /** Colour of the main frame's extent rectangle drawn on the inset. */
+  insetExtentColor: string;
+  /** Where the inset sits on the page; null keeps its automatic corner. */
+  insetBox: PrintLayoutFrameBox | null;
+
+  // Map-frame coordinate grid
+  showGrid: boolean;
+  gridType: PrintLayoutGridType;
+  /** Degrees (Lat/Lon) or metres (UTM, MGRS); 0 picks an interval automatically. */
+  gridInterval: number;
+  /** Label size in typographic points. */
+  gridFontSize: number;
+  /** Draw grid lines across the map, not only border ticks. */
+  gridLines: boolean;
+
+  // Free-form positioning
+  /** The main map frame's page box; null keeps the automatic layout. */
+  mapFrameBox: PrintLayoutFrameBox | null;
+  /** Per-element displacement from the automatic layout; absent = automatic. */
+  elementOffsets: Partial<Record<PrintLayoutMovableElement, PrintLayoutElementOffset>>;
+
   // What the page captures
   captureMode: "viewport" | "extent";
   /** Drawn print extent as `[west, south, east, north]`; null when unset. */
@@ -152,6 +233,10 @@ export interface PrintLayoutConfig {
   atlasFilenamePattern: string;
 }
 
+/** The export resolutions the composer offers, in dots per inch. */
+export const PRINT_LAYOUT_EXPORT_DPIS = [72, 150, 300] as const;
+export type PrintLayoutExportDpi = (typeof PRINT_LAYOUT_EXPORT_DPIS)[number];
+
 const CORNERS = ["top-left", "top-right", "bottom-left", "bottom-right"] as const;
 const PAGE_FILTERS = ["all", "contained", "intersecting"] as const;
 
@@ -172,9 +257,12 @@ export const DEFAULT_PRINT_LAYOUT: PrintLayoutConfig = {
   customHeight: 720,
   customUnit: "px",
   pageMargin: "normal",
+  pageBackground: "#ffffff",
+  panelTheme: "light",
   showPageBorder: false,
   pageBorderColor: "#111827",
   pageBorderWidth: 2,
+  exportDpi: 150,
 
   mapBorderColor: "#9ca3af",
   mapBorderWidth: 1,
@@ -237,6 +325,21 @@ export const DEFAULT_PRINT_LAYOUT: PrintLayoutConfig = {
   crs: "",
   revision: "",
 
+  showInset: false,
+  insetBasemap: "positron",
+  insetZoomOffset: -4,
+  insetExtentColor: "#dc2626",
+  insetBox: null,
+
+  showGrid: false,
+  gridType: "dms",
+  gridInterval: 0,
+  gridFontSize: 7,
+  gridLines: false,
+
+  mapFrameBox: null,
+  elementOffsets: {},
+
   captureMode: "viewport",
   extentBbox: null,
 
@@ -261,11 +364,19 @@ export function createDefaultPrintLayout(): PrintLayoutConfig {
     ...DEFAULT_PRINT_LAYOUT,
     tableColumns: [],
     customLegendEntries: DEFAULT_PRINT_LAYOUT.customLegendEntries.map((entry) => ({ ...entry })),
+    elementOffsets: {},
   };
 }
 
 function str(value: unknown, fallback: string): string {
   return typeof value === "string" ? value : fallback;
+}
+
+/** A `#RGB` / `#RRGGBB` colour, or `fallback` for anything else. */
+function hexColor(value: unknown, fallback: string): string {
+  return typeof value === "string" && /^#(?:[0-9a-f]{3}|[0-9a-f]{6})$/i.test(value.trim())
+    ? value.trim()
+    : fallback;
 }
 
 function bool(value: unknown, fallback: boolean): boolean {
@@ -333,6 +444,13 @@ function claimsId(value: unknown[], index: number, id: string): boolean {
   return false;
 }
 
+/** One of the offered export resolutions, or `fallback` for anything else. */
+function exportDpi(value: unknown, fallback: PrintLayoutExportDpi): PrintLayoutExportDpi {
+  return (PRINT_LAYOUT_EXPORT_DPIS as readonly unknown[]).includes(value)
+    ? (value as PrintLayoutExportDpi)
+    : fallback;
+}
+
 function extent(value: unknown): [number, number, number, number] | null {
   if (!Array.isArray(value) || value.length !== 4) return null;
   if (!value.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
@@ -342,6 +460,43 @@ function extent(value: unknown): [number, number, number, number] | null {
   // image, so treat it as unset (mirrors `normalizeBounds` in project.ts).
   if (west >= east || south >= north) return null;
   return [west, south, east, north];
+}
+
+/** A page-fraction frame box kept on the page, or null for anything else. */
+function frameBox(value: unknown): PrintLayoutFrameBox | null {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return null;
+  const raw = value as Record<string, unknown>;
+  const parts = [raw.x, raw.y, raw.w, raw.h];
+  if (!parts.every((n) => typeof n === "number" && Number.isFinite(n))) return null;
+  const [x, y, w, h] = parts as number[];
+  if (w < 0.01 || h < 0.01) return null;
+  const cw = Math.min(1, w);
+  const ch = Math.min(1, h);
+  return {
+    x: Math.min(1 - cw, Math.max(0, x)),
+    y: Math.min(1 - ch, Math.max(0, y)),
+    w: cw,
+    h: ch,
+  };
+}
+
+/** Valid element offsets only; unknown elements and malformed entries drop. */
+function elementOffsets(value: unknown): PrintLayoutConfig["elementOffsets"] {
+  if (!value || typeof value !== "object" || Array.isArray(value)) return {};
+  const out: PrintLayoutConfig["elementOffsets"] = {};
+  for (const id of PRINT_LAYOUT_MOVABLE_ELEMENTS) {
+    const entry = (value as Record<string, unknown>)[id];
+    if (!entry || typeof entry !== "object" || Array.isArray(entry)) continue;
+    const { dx, dy, scale } = entry as Record<string, unknown>;
+    if (![dx, dy, scale].every((n) => typeof n === "number" && Number.isFinite(n))) continue;
+    out[id] = {
+      // An element can be dragged partly off the page but not lost entirely.
+      dx: Math.min(1, Math.max(-1, dx as number)),
+      dy: Math.min(1, Math.max(-1, dy as number)),
+      scale: Math.min(4, Math.max(0.25, scale as number)),
+    };
+  }
+  return out;
 }
 
 /**
@@ -357,6 +512,7 @@ export function normalizePrintLayoutConfig(value: unknown): PrintLayoutConfig | 
   if (!value || typeof value !== "object" || Array.isArray(value)) return null;
   const raw = value as Record<string, unknown>;
   const d = DEFAULT_PRINT_LAYOUT;
+  const gridInterval = num(raw.gridInterval, d.gridInterval, 0, 10_000_000);
   return {
     title: str(raw.title, d.title),
     subtitle: str(raw.subtitle, d.subtitle),
@@ -373,11 +529,16 @@ export function normalizePrintLayoutConfig(value: unknown): PrintLayoutConfig | 
     customHeight: num(raw.customHeight, d.customHeight, 1, 100000),
     customUnit: oneOf(raw.customUnit, ["mm", "px"] as const, d.customUnit),
     pageMargin: oneOf(raw.pageMargin, ["normal", "narrow", "none"] as const, d.pageMargin),
+    // Drawn behind the page and read for the text contrast, so only a hex
+    // colour is kept: a hand-edited name or typo falls back to white.
+    pageBackground: hexColor(raw.pageBackground, d.pageBackground),
+    panelTheme: oneOf(raw.panelTheme, ["light", "dark"] as const, d.panelTheme),
     showPageBorder: bool(raw.showPageBorder, d.showPageBorder),
     pageBorderColor: str(raw.pageBorderColor, d.pageBorderColor),
     // A page border is drawn only when `showPageBorder` is on, so a zero width
     // would be an invisible "visible" border; the editor's own floor is 1.
     pageBorderWidth: num(raw.pageBorderWidth, d.pageBorderWidth, 1, 20),
+    exportDpi: exportDpi(raw.exportDpi, d.exportDpi),
 
     mapBorderColor: str(raw.mapBorderColor, d.mapBorderColor),
     mapBorderWidth: num(raw.mapBorderWidth, d.mapBorderWidth, 0, 10),
@@ -445,6 +606,27 @@ export function normalizePrintLayoutConfig(value: unknown): PrintLayoutConfig | 
     crs: str(raw.crs, d.crs),
     revision: str(raw.revision, d.revision),
 
+    showInset: bool(raw.showInset, d.showInset),
+    insetBasemap: oneOf(raw.insetBasemap, PRINT_LAYOUT_INSET_BASEMAPS, d.insetBasemap),
+    insetZoomOffset: num(raw.insetZoomOffset, d.insetZoomOffset, -12, 0),
+    insetExtentColor: hexColor(raw.insetExtentColor, d.insetExtentColor).replace(
+      /^#([a-f\d])([a-f\d])([a-f\d])$/i,
+      "#$1$1$2$2$3$3",
+    ),
+    insetBox: frameBox(raw.insetBox),
+
+    showGrid: bool(raw.showGrid, d.showGrid),
+    gridType: oneOf(raw.gridType, ["dms", "decimal", "utm", "mgrs"] as const, d.gridType),
+    gridInterval:
+      raw.gridType === "mgrs" && gridInterval > 0
+        ? Math.ceil(gridInterval / 1000) * 1000
+        : gridInterval,
+    gridFontSize: num(raw.gridFontSize, d.gridFontSize, 3, 36),
+    gridLines: bool(raw.gridLines, d.gridLines),
+
+    mapFrameBox: frameBox(raw.mapFrameBox),
+    elementOffsets: elementOffsets(raw.elementOffsets),
+
     captureMode: oneOf(raw.captureMode, ["viewport", "extent"] as const, d.captureMode),
     extentBbox: extent(raw.extentBbox),
 
@@ -482,13 +664,27 @@ export function printLayoutConfigsEqual(a: PrintLayoutConfig, b: PrintLayoutConf
   for (const key of Object.keys(DEFAULT_PRINT_LAYOUT) as (keyof PrintLayoutConfig)[]) {
     const left = a[key];
     const right = b[key];
-    if (Array.isArray(left) || Array.isArray(right)) {
-      if (JSON.stringify(left) !== JSON.stringify(right)) return false;
+    if (
+      (left !== null && typeof left === "object") ||
+      (right !== null && typeof right === "object")
+    ) {
+      if (stableJson(left) !== stableJson(right)) return false;
     } else if (left !== right) {
       return false;
     }
   }
   return true;
+}
+
+/** JSON with object keys sorted, so key order never reads as a change. */
+function stableJson(value: unknown): string {
+  return JSON.stringify(value, (_key, v: unknown) =>
+    v && typeof v === "object" && !Array.isArray(v)
+      ? Object.fromEntries(
+          Object.entries(v as Record<string, unknown>).sort(([a], [b]) => a.localeCompare(b)),
+        )
+      : v,
+  );
 }
 
 /**

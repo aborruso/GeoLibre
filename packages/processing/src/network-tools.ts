@@ -1,15 +1,12 @@
 import { featureCollection } from "@turf/helpers";
-import type { Feature, Point } from "geojson";
+import type { Feature } from "geojson";
 import {
-  type GeoLibreLayer,
   type RoutingMetric,
   type RoutingMode,
-  type RoutingPoint,
   buildIsochroneRequest,
   buildMatrixRequest,
   RoutingRequestError,
   buildRouteRequest,
-  compareSequenceValues,
   getRoutingConfig,
   isochroneResponseToFeatures,
   matrixResponseToFeatures,
@@ -19,7 +16,23 @@ import {
   requestRoute,
   routeResponseToFeatures,
 } from "@geolibre/core";
+import {
+  getLayer,
+  layerToRoutingPoints,
+  layerToSequencedPoints,
+  localClosestFacilityTool,
+  localServiceAreaTool,
+  localShortestPathTool,
+} from "./local-network-tools";
 import type { ProcessingAlgorithm, ProcessingContext } from "./types";
+
+export {
+  layerToSequencedPoints,
+  localClosestFacilityTool,
+  localServiceAreaTool,
+  localShortestPathTool,
+  parseCostBreaks,
+} from "./local-network-tools";
 
 /**
  * Network-analysis processing tools (isochrones / service areas, OD cost
@@ -44,74 +57,6 @@ const MODE_OPTIONS = [
   { value: "pedestrian", label: "Walking" },
   { value: "bicycle", label: "Cycling" },
 ];
-
-function getLayer(ctx: ProcessingContext, paramId: string): GeoLibreLayer | undefined {
-  const layerId = ctx.parameters[paramId] as string | undefined;
-  return ctx.layers.find((layer) => layer.id === layerId);
-}
-
-/** Derives a stable point id from the feature id, an `id`/`name` property, or
- *  the feature index. */
-function pointId(feature: Feature, index: number): string | number {
-  const props = feature.properties ?? {};
-  return (
-    (feature.id as string | number | undefined) ??
-    (props.id as string | number | undefined) ??
-    (props.ID as string | number | undefined) ??
-    (props.name as string | undefined) ??
-    index
-  );
-}
-
-/**
- * Extracts routing points from a layer's Point features, deriving a stable id
- * from the feature id, an `id`/`name` property, or the feature index. Non-point
- * geometries are skipped.
- */
-function layerToRoutingPoints(layer: GeoLibreLayer | undefined): RoutingPoint[] {
-  const features = layer?.geojson?.features ?? [];
-  const points: RoutingPoint[] = [];
-  features.forEach((feature, index) => {
-    if (feature.geometry?.type !== "Point") return;
-    const [lon, lat] = (feature.geometry as Point).coordinates;
-    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
-    points.push({ id: pointId(feature, index), lon, lat });
-  });
-  return points;
-}
-
-/**
- * Extracts routing points in visiting order. With no `orderField`, points keep
- * the layer's feature order. With an `orderField`, points are sorted by that
- * attribute (numbers or timestamps sort chronologically; see
- * {@link compareSequenceValues}), keeping feature order as a stable tiebreaker.
- * Non-point geometries are skipped.
- */
-export function layerToSequencedPoints(
-  layer: GeoLibreLayer | undefined,
-  orderField: string,
-): RoutingPoint[] {
-  const features = layer?.geojson?.features ?? [];
-  const entries: { point: RoutingPoint; order: unknown; index: number }[] = [];
-  features.forEach((feature, index) => {
-    if (feature.geometry?.type !== "Point") return;
-    const [lon, lat] = (feature.geometry as Point).coordinates;
-    if (!Number.isFinite(lon) || !Number.isFinite(lat)) return;
-    const props = feature.properties ?? {};
-    entries.push({
-      point: { id: pointId(feature, index), lon, lat },
-      order: orderField ? props[orderField] : index,
-      index,
-    });
-  });
-  if (orderField) {
-    entries.sort((a, b) => {
-      const cmp = compareSequenceValues(a.order, b.order);
-      return cmp !== 0 ? cmp : a.index - b.index;
-    });
-  }
-  return entries.map((entry) => entry.point);
-}
 
 function resolveEndpoint(ctx: ProcessingContext): string {
   const param = (ctx.parameters.endpoint as string | undefined)?.trim();
@@ -381,7 +326,7 @@ export const sequentialRouteTool: ProcessingAlgorithm = {
       const isClientError =
         error instanceof RoutingRequestError && error.status >= 400 && error.status < 500;
       const hint = isClientError
-        ? " The routing server rejected the request — reduce the number of points or use your own server (Settings → Environment Variables, VITE_ROUTING_ENDPOINT)."
+        ? " The routing server rejected the request — reduce the number of points or use your own server (Settings → Environment variables, VITE_ROUTING_ENDPOINT)."
         : "";
       ctx.log(`Routing failed: ${message}.${hint}`);
     }
@@ -392,6 +337,9 @@ export const NETWORK_TOOLS: ProcessingAlgorithm[] = [
   isochroneTool,
   odMatrixTool,
   sequentialRouteTool,
+  localShortestPathTool,
+  localClosestFacilityTool,
+  localServiceAreaTool,
 ];
 
 export function getNetworkTool(id: string): ProcessingAlgorithm | undefined {

@@ -54,6 +54,9 @@ ARG VITE_WELCOME_DISABLED=
 # postMessage API. Usually set at RUN time instead (-e GEOLIBRE_EMBED_ORIGINS=…),
 # which the entrypoint writes into the runtime config without a rebuild.
 ARG VITE_GEOLIBRE_EMBED_ORIGINS=
+# Default project storage backend ("local" or "server"). Unset defaults to "local".
+# Also settable at RUN time (-e GEOLIBRE_PROJECT_STORAGE=…).
+ARG VITE_GEOLIBRE_PROJECT_STORAGE=
 # Self-hosted project sharing server (https://…, or "off" to remove Share and the
 # Project Gallery). Unset uses the public hosted service. Like the embed origins,
 # normally set at RUN time instead (-e GEOLIBRE_SHARE_URL=…) so a prebuilt image
@@ -65,6 +68,11 @@ ARG VITE_GEOLIBRE_COLLAB_URL=
 # Name shown at the start of the toolbar and in the browser tab, replacing
 # "GeoLibre". Also settable at RUN time (-e GEOLIBRE_APP_NAME=…).
 ARG VITE_GEOLIBRE_APP_NAME=
+# Set to 1 to disable the regional basemaps (Amap, Tencent), whose tiles are
+# served from mainland China: the basemap pickers hide them and a project that
+# names one opens on the default basemap. Also settable at RUN time
+# (-e GEOLIBRE_DISABLE_REGIONAL_BASEMAPS=1).
+ARG VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS=
 # GeoLens catalog default. Also settable at RUN time
 # (-e GEOLIBRE_GEOLENS_URL=...).
 ARG VITE_GEOLENS_DEFAULT_URL=same-origin
@@ -87,9 +95,11 @@ ENV VITE_GEE_OAUTH_CLIENT_ID=${VITE_GEE_OAUTH_CLIENT_ID}
 ENV VITE_MAPILLARY_ACCESS_TOKEN=${VITE_MAPILLARY_ACCESS_TOKEN}
 ENV VITE_WELCOME_DISABLED=${VITE_WELCOME_DISABLED}
 ENV VITE_GEOLIBRE_EMBED_ORIGINS=${VITE_GEOLIBRE_EMBED_ORIGINS}
+ENV VITE_GEOLIBRE_PROJECT_STORAGE=${VITE_GEOLIBRE_PROJECT_STORAGE}
 ENV VITE_GEOLIBRE_SHARE_URL=${VITE_GEOLIBRE_SHARE_URL}
 ENV VITE_GEOLIBRE_COLLAB_URL=${VITE_GEOLIBRE_COLLAB_URL}
 ENV VITE_GEOLIBRE_APP_NAME=${VITE_GEOLIBRE_APP_NAME}
+ENV VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS=${VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS}
 ENV VITE_GEOLENS_DEFAULT_URL=${VITE_GEOLENS_DEFAULT_URL}
 ENV GEOLIBRE_NO_EXTERNAL_CDN=${GEOLIBRE_NO_EXTERNAL_CDN}
 ENV VITE_GEOLIBRE_CAPABILITIES=${VITE_GEOLIBRE_CAPABILITIES}
@@ -123,16 +133,20 @@ ARG TARGETARCH
 # the slim base image does not ship. openssl provides `openssl passwd` used by
 # entrypoint.sh to hash the optional Basic Auth password.
 RUN apt-get update \
-  && apt-get install -y --no-install-recommends nginx libexpat1 openssl \
+  && apt-get install -y --no-install-recommends nginx libexpat1 openssl ca-certificates \
   && rm -rf /var/lib/apt/lists/* \
   && rm -f /etc/nginx/sites-enabled/default
 
 # Install the sidecar package plus the core conversion stack. duckdb and
 # rio-cogeo (rasterio) publish linux/arm64 wheels, so Vector->GeoParquet,
-# CSV->GeoParquet and Raster->COG work on both architectures.
+# CSV->GeoParquet and Raster->COG work on both architectures. Pre-bake DuckDB's
+# spatial extension so air-gapped containers load it offline without internet access.
 COPY backend/geolibre_server /opt/geolibre_server
+ENV DUCKDB_EXTENSION_DIRECTORY=/opt/duckdb_extensions
 RUN pip install --no-cache-dir /opt/geolibre_server \
-  && pip install --no-cache-dir "duckdb>=1.1.0" "rio-cogeo>=5.0.0"
+  && pip install --no-cache-dir "duckdb>=1.1.0" "rio-cogeo>=5.0.0" \
+  && mkdir -p "$DUCKDB_EXTENSION_DIRECTORY" \
+  && python -c "import os, duckdb; conn = duckdb.connect(); conn.execute(\"SET extension_directory='\" + os.environ['DUCKDB_EXTENSION_DIRECTORY'] + \"'\"); conn.execute('INSTALL spatial'); conn.execute('LOAD spatial')"
 
 # freestiler (PMTiles) and whitebox-workflows publish no linux/arm64 wheels, so
 # they are installed on amd64 only. On arm64 those tools report unavailable
@@ -151,7 +165,8 @@ RUN if [ "$TARGETARCH" = "amd64" ]; then \
 # outputs); override GEOLIBRE_CONVERSION_ROOTS to widen or disable.
 ENV GEOLIBRE_CONVERSION_PYTHON=/usr/local/bin/python \
     WBW_EXTERNAL_PYTHON=/usr/local/bin/python \
-    GEOLIBRE_CONVERSION_ROOTS=/data
+    GEOLIBRE_CONVERSION_ROOTS=/data \
+    GEOLIBRE_DISABLE_SHUTDOWN=1
 RUN mkdir -p /data
 
 # For the same reason, the sidecar's PostGIS endpoints refuse every destination
@@ -175,12 +190,15 @@ COPY docker/nginx.conf /etc/nginx/nginx.conf.template
 COPY docker/entrypoint.sh /usr/local/bin/entrypoint.sh
 COPY docker/deployment_policy.py /usr/local/lib/geolibre/deployment_policy.py
 COPY docker/sidecar_policy.py /usr/local/lib/geolibre/sidecar_policy.py
+COPY docker/credential_broker.py /usr/local/lib/geolibre/credential_broker.py
 RUN chmod +x /usr/local/bin/entrypoint.sh \
   # Default auth snippet (disabled). entrypoint.sh rewrites it at start based
   # on GEOLIBRE_AUTH_USER/GEOLIBRE_AUTH_PASSWORD; baking a valid default keeps
   # `nginx -t` and non-entrypoint invocations working.
   && printf '# Basic Auth disabled (GEOLIBRE_AUTH_USER/GEOLIBRE_AUTH_PASSWORD not set).\n' > /etc/nginx/geolibre-auth.conf \
   && printf '# AI proxy disabled (GEOLIBRE_AI_URL not set).\n' > /etc/nginx/geolibre-ai-proxy.conf \
+  && printf '# Credential broker http zones disabled.\n' > /etc/nginx/geolibre-broker-http.conf \
+  && printf '# Credential broker proxy disabled.\n' > /etc/nginx/geolibre-broker-proxy.conf \
   && printf '# Sidecar guards generated at boot.\n' > /etc/nginx/geolibre-sidecar-guards.conf \
   && printf '# Sidecar off switch generated at boot.\n' > /etc/nginx/geolibre-sidecar-off.conf
 COPY --from=build /app/apps/geolibre-desktop/dist /usr/share/nginx/html

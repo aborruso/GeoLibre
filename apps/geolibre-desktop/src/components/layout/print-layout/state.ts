@@ -53,13 +53,15 @@ export interface PrintLayoutUiState {
    * half-typed "#" never corrupts the layout colour.
    */
   mapBackgroundDraft: string;
+  /** Draft for the page background hex field, committed the same way. */
+  pageBackgroundDraft: string;
   /** True while the dialog is hidden for the user to draw a print extent. */
   drawingExtent: boolean;
   /** Current atlas page (may go stale when a filter shrinks the series). */
   atlasIndex: number;
   /** True while the atlas drives the live map (stepping or exporting). */
   atlasBusy: boolean;
-  atlasProgress: { current: number; total: number } | null;
+  atlasProgress: { current: number; total: number; cancellable?: boolean } | null;
   /** Out-of-range notice from the last fixed-scale atlas capture. */
   atlasScaleNotice: string | null;
   /** The map's visible bounds after the last atlas capture, keyed by page. */
@@ -79,6 +81,8 @@ export interface PrintLayoutUiState {
   controlsWidth: number;
   /** Explicit dialog size once the corner grip is dragged (null = default). */
   dialogSize: { width: number; height: number } | null;
+  /** True while the preview shows drag/resize handles on the page elements. */
+  arranging: boolean;
 }
 
 /** Everything the Print Layout composer holds. */
@@ -97,6 +101,8 @@ export type PrintLayoutAction =
   | { type: "setCustomSize"; width?: number; height?: number }
   /** Type or pick a map background; complete hex colours are committed. */
   | { type: "commitMapBackground"; value: string }
+  /** Type or pick a page background; complete hex colours are committed. */
+  | { type: "commitPageBackground"; value: string }
   /** Toggle the atlas; (re-)enabling starts the series from its first page. */
   | { type: "setAtlasEnabled"; enabled: boolean }
   /** Pick the atlas coverage layer (by hand or by the defaulting effect). */
@@ -134,7 +140,9 @@ export type PrintLayoutAction =
   /** Set the controls column width, clamped to its bounds. */
   | { type: "setControlsWidth"; width: number }
   /** Nudge the controls column width (keyboard splitter), clamped. */
-  | { type: "nudgeControlsWidth"; delta: number };
+  | { type: "nudgeControlsWidth"; delta: number }
+  /** Put every dragged element and frame back in its automatic place. */
+  | { type: "resetArrangement" };
 
 /** Props every per-element editor takes: the persisted layout and the dispatch. */
 export interface LayoutEditorProps {
@@ -171,6 +179,7 @@ export function createPrintLayoutState(layout: PrintLayoutConfig): PrintLayoutSt
     legendDict: "",
     legendDictError: null,
     mapBackgroundDraft: layout.mapBackground,
+    pageBackgroundDraft: layout.pageBackground,
     drawingExtent: false,
     atlasIndex: 0,
     atlasBusy: false,
@@ -186,6 +195,7 @@ export function createPrintLayoutState(layout: PrintLayoutConfig): PrintLayoutSt
     scaleNotice: null,
     controlsWidth: CONTROLS_DEFAULT_WIDTH,
     dialogSize: null,
+    arranging: false,
   };
 }
 
@@ -231,6 +241,21 @@ function patchUi(state: PrintLayoutState, patch: Partial<PrintLayoutUiState>): P
   return { ...state, ...patch };
 }
 
+/**
+ * Record a typed or picked background colour in its draft field, and commit it
+ * to the layout only once it is a complete `#RGB` / `#RRGGBB` value, so a
+ * half-typed "#" never corrupts the layout colour.
+ */
+function commitHexColor(
+  state: PrintLayoutState,
+  field: "mapBackground" | "pageBackground",
+  draft: "mapBackgroundDraft" | "pageBackgroundDraft",
+  value: string,
+): PrintLayoutState {
+  const next = patchUi(state, { [draft]: value });
+  return HEX_COLOR.test(value.trim()) ? patchLayout(next, { [field]: value.trim() }) : next;
+}
+
 /** Clamp a controls column width to its bounds. */
 function clampControlsWidth(width: number): number {
   return Math.max(CONTROLS_MIN_WIDTH, Math.min(CONTROLS_MAX_WIDTH, width));
@@ -259,13 +284,10 @@ export function printLayoutReducer(
       if (action.height !== undefined) patch.customHeight = Math.max(1, action.height);
       return patchLayout(state, patch);
     }
-    case "commitMapBackground": {
-      const value = action.value;
-      const next = patchUi(state, { mapBackgroundDraft: value });
-      return HEX_COLOR.test(value.trim())
-        ? patchLayout(next, { mapBackground: value.trim() })
-        : next;
-    }
+    case "commitMapBackground":
+      return commitHexColor(state, "mapBackground", "mapBackgroundDraft", action.value);
+    case "commitPageBackground":
+      return commitHexColor(state, "pageBackground", "pageBackgroundDraft", action.value);
     case "setAtlasEnabled": {
       const next = patchLayout(state, { atlasEnabled: action.enabled });
       return action.enabled ? patchUi(next, { atlasIndex: 0 }) : next;
@@ -366,5 +388,10 @@ export function printLayoutReducer(
       return patchUi(state, {
         controlsWidth: clampControlsWidth(state.controlsWidth + action.delta),
       });
+    case "resetArrangement": {
+      const { mapFrameBox, insetBox, elementOffsets } = state.layout;
+      if (!mapFrameBox && !insetBox && Object.keys(elementOffsets).length === 0) return state;
+      return patchLayout(state, { mapFrameBox: null, insetBox: null, elementOffsets: {} });
+    }
   }
 }

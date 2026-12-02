@@ -116,6 +116,7 @@ token = os.environ["GEOLIBRE_AI_PROXY_TOKEN"]
 config = f"""
 location ^~ /ai/ {{
 {real_ip}
+    client_max_body_size 10m;
     proxy_pass {upstream}/;
     proxy_http_version 1.1;
     proxy_ssl_server_name on;
@@ -145,6 +146,12 @@ location ^~ /ai {
 EOF
 fi
 
+# Optional self-hosted credential broker routes (/broker/<id>/..., issue #1679).
+# Generates nginx rate-limit zones, origin guards, and reverse-proxy blocks with
+# credentials injected server-side. set -e stops boot on any invalid route.
+python /usr/local/lib/geolibre/credential_broker.py
+chmod 640 /etc/nginx/geolibre-broker-http.conf /etc/nginx/geolibre-broker-proxy.conf
+
 # Runtime config the app reads at load (index.html pulls it in before the
 # bundle). Written on every boot, after the optional blocks above have exported
 # their values, so toggling any of these env vars across restarts takes effect.
@@ -160,6 +167,7 @@ import sys
 # The env validators live next to the policy builder so GEOLIBRE_* variables and
 # the matching deployment.json fields cannot disagree about what is valid.
 sys.path.insert(0, "/usr/local/lib/geolibre")
+from credential_broker import load_broker_routes, public_route_manifest
 from deployment_policy import (
     builtin_services_hidden,
     normalize_collab_url,
@@ -168,6 +176,7 @@ from deployment_policy import (
     parse_capabilities_env,
     parse_embed_origins,
     read_services_file,
+    regional_basemaps_disabled,
     service_url,
 )
 
@@ -181,6 +190,13 @@ browser_globals = {}
 if os.environ.get("GEOLIBRE_AI_URL"):
     deployment["VITE_GEOLIBRE_AI_URL"] = os.environ["GEOLIBRE_AI_URL"]
     deployment["VITE_GEOLIBRE_AI_MODEL"] = os.environ["GEOLIBRE_AI_MODEL"]
+
+# Publish non-secret broker route references (/broker/<id>) when configured.
+broker_manifest = public_route_manifest(load_broker_routes())
+if broker_manifest:
+    deployment["VITE_GEOLIBRE_BROKER_ROUTES"] = json.dumps(
+        broker_manifest, separators=(",", ":"), allow_nan=False
+    )
 
 # Optional deployment service catalog. Read the mounted file on every startup;
 # only the catalog fields are public, never the file path or other keys.
@@ -198,6 +214,16 @@ if services_file:
 # GEOLIBRE_SERVICES_FILE).
 if builtin_services_hidden(os.environ.get("GEOLIBRE_BUILTIN_SERVICES", "")):
     deployment["VITE_GEOLIBRE_BUILTIN_SERVICES"] = "off"
+
+# Optional switch for the regional basemaps (Amap, Tencent), whose tiles are
+# served from mainland China. 1/true hides them in the basemap pickers and makes
+# a project that names one open on the default basemap; 0/false offers them even
+# when the image was built with them disabled. Any other value fails the boot.
+regional_disabled = regional_basemaps_disabled(
+    os.environ.get("GEOLIBRE_DISABLE_REGIONAL_BASEMAPS", "")
+)
+if regional_disabled is not None:
+    deployment["VITE_GEOLIBRE_DISABLE_REGIONAL_BASEMAPS"] = "1" if regional_disabled else "0"
 
 # Optional Clerk sign-in gate. The publishable key is intentionally public and
 # is all the browser needs; Clerk secrets never enter the image or runtime
@@ -337,6 +363,23 @@ share_url = os.environ.get("GEOLIBRE_SHARE_URL", "").strip()
 if share_url:
     deployment["VITE_GEOLIBRE_SHARE_URL"] = normalize_share_url(share_url)
 
+# Default project storage backend ("local" or "server"). Default is "local" (unset).
+# "server" routes Save and Save As to the configured projects server.
+project_storage = os.environ.get("GEOLIBRE_PROJECT_STORAGE", "").strip().lower()
+if project_storage:
+    if project_storage not in ("local", "server"):
+        raise SystemExit("ERROR: GEOLIBRE_PROJECT_STORAGE must be local or server.")
+    if project_storage == "server":
+        if not share_url:
+            raise SystemExit(
+                "ERROR: GEOLIBRE_PROJECT_STORAGE=server requires GEOLIBRE_SHARE_URL to be set."
+            )
+        if share_url.lower() == "off":
+            raise SystemExit(
+                "ERROR: GEOLIBRE_PROJECT_STORAGE=server cannot be used with GEOLIBRE_SHARE_URL=off."
+            )
+    deployment["VITE_GEOLIBRE_PROJECT_STORAGE"] = project_storage
+
 # Display name for the app chrome (toolbar label, browser tab). Unset keeps
 # "GeoLibre". It is rendered as text, never markup, and json.dump below escapes
 # it for the generated script, so no further validation is needed here.
@@ -354,6 +397,18 @@ if collab_url:
 geolens_url = os.environ.get("GEOLIBRE_GEOLENS_URL", "").strip()
 if geolens_url:
     deployment["VITE_GEOLENS_DEFAULT_URL"] = normalize_geolens_url(geolens_url)
+
+# Overpass API endpoint for the OSM downloader. Unset keeps the public GeoLibre
+# relay; set it to keep area-of-interest queries on an instance you trust. Read
+# from the generated deployment.json, which already applied GEOLIBRE_OVERPASS_URL
+# over the mounted file and validated both, so an endpoint set in either place
+# also rides in this synchronous config and survives a blocked or late
+# deployment.json fetch instead of falling back to the public relay.
+with open("/usr/share/nginx/html/deployment.json", encoding="utf-8") as policy_file:
+    overpass_url = json.load(policy_file).get("osm", {}).get("overpassUrl")
+if overpass_url:
+    deployment["VITE_GEOLIBRE_OVERPASS_URL"] = overpass_url
+    print("Overpass API endpoint: " + overpass_url)
 
 # Capabilities also ride in the runtime config, which loads synchronously, so an
 # env-set grant survives a blocked or late deployment.json. "none" grants nothing.
@@ -389,6 +444,11 @@ if [ -n "$(trim "${GEOLIBRE_SHARE_URL:-}")" ]; then
   esac
 fi
 
+if [ -n "$(trim "${GEOLIBRE_PROJECT_STORAGE:-}")" ]; then
+  PROJECT_STORAGE_LOG=$(trim "$GEOLIBRE_PROJECT_STORAGE" | tr '[:upper:]' '[:lower:]')
+  echo "Default project storage: $PROJECT_STORAGE_LOG"
+fi
+
 if [ -n "$(trim "${GEOLIBRE_COLLAB_URL:-}")" ]; then
   echo "Collaboration relay: $(trim "$GEOLIBRE_COLLAB_URL")"
 fi
@@ -417,6 +477,11 @@ fi
 if [ "$(printf '%s' "$(trim "${GEOLIBRE_BUILTIN_SERVICES:-}")" | tr '[:upper:]' '[:lower:]')" = "off" ]; then
   echo "Built-in starter services: hidden (GEOLIBRE_BUILTIN_SERVICES=off)"
 fi
+
+case "$(trim "${GEOLIBRE_DISABLE_REGIONAL_BASEMAPS:-}" | tr '[:upper:]' '[:lower:]')" in
+  1 | true) echo "Regional basemaps (served from mainland China): disabled" ;;
+  0 | false) echo "Regional basemaps (served from mainland China): enabled" ;;
+esac
 
 if [ -n "$(trim "${GEOLIBRE_CLERK_PUBLISHABLE_KEY:-}")" ]; then
   # Lower-cased to match the Python validator above, which compares after
@@ -524,9 +589,41 @@ if auth0_domain:
         )
     auth0_frame_src = f" https://{auth0_host}"
 
+def _trusted_header_value(env_name, example, allow_underscores=True):
+    header = os.environ.get(env_name, "").strip()
+    if not header:
+        return "\"\""
+    pattern = r"[A-Za-z][A-Za-z0-9_-]{0,63}" if allow_underscores else r"[A-Za-z][A-Za-z0-9-]{0,63}"
+    if not re.fullmatch(pattern, header):
+        if not allow_underscores:
+            raise SystemExit(
+                f"ERROR: {env_name} must be a hyphenated HTTP header name without underscores "
+                f"(nginx ignores underscored headers by default; for example {example})."
+            )
+        raise SystemExit(
+            f"ERROR: {env_name} must be a valid HTTP header name "
+            f"(for example {example})."
+        )
+    return "$http_" + header.lower().replace("-", "_")
+
+if os.environ.get("GEOLIBRE_TRUSTED_ROLES_HEADER", "").strip() and not os.environ.get("GEOLIBRE_TRUSTED_USER_HEADER", "").strip():
+    raise SystemExit(
+        "ERROR: GEOLIBRE_TRUSTED_ROLES_HEADER requires GEOLIBRE_TRUSTED_USER_HEADER."
+    )
+
+tenant_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_TENANT_HEADER", "X-Auth-Request-User")
+user_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_USER_HEADER", "X-Auth-Request-User", allow_underscores=False)
+roles_header_value = _trusted_header_value("GEOLIBRE_TRUSTED_ROLES_HEADER", "X-Auth-Request-Groups", allow_underscores=False)
+
 src = open("/etc/nginx/nginx.conf.template").read()
 open("/etc/nginx/conf.d/default.conf", "w").write(
     src.replace("__GEOLIBRE_SIDECAR_TOKEN__", token).replace(
+        "__GEOLIBRE_TENANT_HEADER_VALUE__", tenant_header_value
+    ).replace(
+        "__GEOLIBRE_USER_HEADER_VALUE__", user_header_value
+    ).replace(
+        "__GEOLIBRE_ROLES_HEADER_VALUE__", roles_header_value
+    ).replace(
         "__GEOLIBRE_COLLAB_CONNECT_SRC__", collab_src
     ).replace(
         "__GEOLIBRE_CLERK_SCRIPT_SRC__", clerk_src
@@ -597,6 +694,9 @@ if [ "${GEOLIBRE_DISABLE_SIDECAR:-0}" = "1" ]; then
   echo "Sidecar disabled: GEOLIBRE_DISABLE_SIDECAR=1."
 elif [ "$SIDECAR_START" = "1" ]; then
   echo "Sidecar starting: deployment capabilities permit sidecar routes."
+  if [ -n "${GEOLIBRE_TRUSTED_USER_HEADER:-}" ] && [ -z "${GEOLIBRE_IDENTITY_JWT_SECRET:-}" ]; then
+    export GEOLIBRE_TRUST_IDENTITY_HEADERS=1
+  fi
   python -m uvicorn geolibre_server.app.main:app \
     --host 127.0.0.1 --port 8765 &
 else

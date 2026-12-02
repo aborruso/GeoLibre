@@ -4,7 +4,8 @@ import {
   createPointerElevationResolver,
   effectiveLayerRenderState,
   getActiveEllipsoid,
-  isPopupHoverEnabled,
+  comparePinFor,
+  wantsHoverTooltip,
   normalizeArcgisWkid,
   resolvePopupMaxWidth,
   useAppStore,
@@ -326,6 +327,19 @@ export function ArcgisCanvas({
           identifyFeaturesAt: (point, layerId) => current.identifyFeaturesAt(point, layerId),
           toLngLat: (point) => current.lngLatOf(mapView.toMap(point)),
           zoom: () => current.readView().zoom,
+          // Web Mercator metres per pixel. A Web Mercator 2D view reports that
+          // as its resolution; any other view (a scene, or a 2D view in another
+          // WKID, whose resolution is in that CRS's units) goes through its
+          // scale: ground metres at ArcGIS's 96 DPI, stretched by 1/cos(lat)
+          // as Web Mercator stretches the ground at the view's latitude.
+          resolution: () => {
+            if (mapView.type === "2d" && (wkid === undefined || wkid === 3857 || wkid === 102100))
+              return mapView.resolution;
+            // readView projects the centre to WGS84, which a projected 2D
+            // view's own center.latitude (null there) does not.
+            const latitude = Math.max(-85, Math.min(85, current.readView().center[1]));
+            return mapView.scale / (96 / 0.0254) / Math.cos((latitude * Math.PI) / 180);
+          },
           showPopup: (lngLat, content, maxWidth, onClose) => {
             removePopup();
             if (cancelled || !mapView.container) return;
@@ -645,6 +659,11 @@ export function ArcgisCanvas({
           const surface = mapView.container.querySelector<HTMLElement>(".esri-view-surface");
           if (surface) surface.style.cursor = cursor;
         };
+        /** The pinned feature a hovered one of `layerId` is compared with, if any. */
+        const compareFor = (layerId: string) => {
+          const pin = comparePinFor(layerId, useAppStore.getState());
+          return pin ? { pin, labels: identifyAllLabelsRef.current.compare } : null;
+        };
         /** Visible layers that show a hover tip, and the geotagged-photo layers. */
         const pointerTargets = () => {
           const next = useAppStore.getState();
@@ -655,7 +674,7 @@ export function ArcgisCanvas({
           return {
             hover: new Map(
               visible
-                .filter((layer) => next.hoverTooltipsEnabled && isPopupHoverEnabled(layer.popup))
+                .filter((layer) => wantsHoverTooltip(layer, next))
                 .map((layer) => [layer.id, layer]),
             ),
             photos: new Set(
@@ -719,6 +738,7 @@ export function ArcgisCanvas({
                     ? { type: "Feature", properties: hit.properties, geometry: hit.geometry }
                     : null,
                   zoom: current.readView().zoom,
+                  compare: compareFor(layer.id),
                 })
               : null;
           if (!content) {
@@ -783,6 +803,15 @@ export function ArcgisCanvas({
           // its popup but is defined before these closures exist.
           const stopIdentifyWatch = useAppStore.subscribe((state, previous) => {
             if (!state.hoverTooltipsEnabled && previous.hoverTooltipsEnabled) removeHoverTip();
+            // A comparison drawn against the old pin (or none) must not outlive
+            // the change under a motionless cursor, nor a frame already queued
+            // redraw it; the next pointer move draws the right tip.
+            if (state.comparePin !== previous.comparePin) {
+              if (hoverFrame) cancelAnimationFrame(hoverFrame);
+              hoverFrame = 0;
+              hoverPending = null;
+              removeHoverTip();
+            }
             if (state.identifyLayerId && !previous.identifyLayerId) {
               removePhotoPopup();
               removeHoverTip();

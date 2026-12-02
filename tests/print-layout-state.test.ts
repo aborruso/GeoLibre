@@ -40,6 +40,7 @@ const fakeCapture = (width = 100): CapturedMap => ({
   metersPerPixel: 2,
   pixelRatio: 1,
   bearingDeg: 0,
+  georef: null,
 });
 
 describe("createPrintLayoutState", () => {
@@ -161,6 +162,26 @@ describe("printLayoutReducer: map frame", () => {
     const full = run(partial, { type: "commitMapBackground", value: " #123 " });
     assert.equal(full.mapBackgroundDraft, " #123 ");
     assert.equal(full.layout.mapBackground, "#123");
+  });
+
+  it("commits only complete hex page backgrounds but always keeps the draft", () => {
+    const partial = run(stateWith({ pageBackground: "#ffffff" }), {
+      type: "commitPageBackground",
+      value: "#0d1",
+    });
+    assert.equal(partial.pageBackgroundDraft, "#0d1");
+    assert.equal(partial.layout.pageBackground, "#0d1");
+    const typing = run(partial, { type: "commitPageBackground", value: "#0d1b" });
+    assert.equal(typing.pageBackgroundDraft, "#0d1b");
+    assert.equal(typing.layout.pageBackground, "#0d1");
+    // Five digits are neither #RGB nor #RRGGBB: still only a draft.
+    const fiveDigits = run(typing, { type: "commitPageBackground", value: "#0d1b2" });
+    assert.equal(fiveDigits.pageBackgroundDraft, "#0d1b2");
+    assert.equal(fiveDigits.layout.pageBackground, "#0d1");
+    const full = run(fiveDigits, { type: "commitPageBackground", value: "#0d1b2a" });
+    assert.equal(full.layout.pageBackground, "#0d1b2a");
+    // The map background is a separate colour and stays as it was.
+    assert.equal(full.layout.mapBackground, partial.layout.mapBackground);
   });
 
   it("switches to the extent when one is drawn and back when cleared", () => {
@@ -433,5 +454,29 @@ describe("printLayoutReducer: element toggles", () => {
       { type: "setLayout", patch: { showNorthArrow: true, showColorbar: false } },
     );
     assert.ok(printLayoutConfigsEqual(toggled.layout, createDefaultPrintLayout()));
+  });
+});
+
+describe("printLayoutReducer: free-form arrangement (GH #3530)", () => {
+  it("resets every placed frame and moved element in one step", () => {
+    const state = stateWith({
+      mapFrameBox: { x: 0.1, y: 0.1, w: 0.5, h: 0.5 },
+      insetBox: { x: 0.7, y: 0.7, w: 0.2, h: 0.2 },
+      elementOffsets: { legend: { dx: 0.1, dy: 0, scale: 1.5 } },
+    });
+    const next = printLayoutReducer(state, { type: "resetArrangement" });
+    assert.equal(next.layout.mapFrameBox, null);
+    assert.equal(next.layout.insetBox, null);
+    assert.deepEqual(next.layout.elementOffsets, {});
+    assert.ok(printLayoutConfigsEqual(next.layout, createDefaultPrintLayout()));
+  });
+
+  it("is a no-op on an automatic layout", () => {
+    const state = stateWith();
+    assert.equal(printLayoutReducer(state, { type: "resetArrangement" }), state);
+  });
+
+  it("starts with the arrange handles hidden", () => {
+    assert.equal(stateWith().arranging, false);
   });
 });
